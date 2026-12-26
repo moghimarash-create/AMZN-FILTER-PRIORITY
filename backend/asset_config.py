@@ -25,10 +25,18 @@ SERVICE_SLUG: str = "amzn-filter-priority"
 DEFAULT_PROFILE_ID: str = "amzn"
 DEFAULT_PROFILE_NAME: str = "AMZN (Amazon · 94 Cols)"
 
-# Kalshi Trade API v2 Amazon Daily & Weekly Series Tickers (with strict cross-asset isolation)
+# Kalshi Trade API v2 Amazon Perp (`KXAMZNPERP`) + Daily/Weekly Series Tickers (strict cross-asset isolation)
+PERP_MARKET_TICKER: str = "KXAMZNPERP"
+PERP_MAX_SAFE_LEVERAGE: float = 2.50
+PERP_EXCHANGE_MAX_LEVERAGE: float = 4.96
+PERP_MAKER_FEE_RATE: float = 0.0002
+PERP_DEFAULT_CONTRACT_SIZE: float = 0.02
+PERP_DEFAULT_MIN_QTY: float = 0.01
+PERP_DEFAULT_TICK_SIZE: float = 0.0001
+
 DAILY_SERIES_TICKER: str = "KXAMZND"
 WEEKLY_SERIES_TICKER: str = "KXAMZNW"
-ALLOWED_SERIES_PREFIXES: Tuple[str, ...] = (DAILY_SERIES_TICKER, WEEKLY_SERIES_TICKER)
+ALLOWED_SERIES_PREFIXES: Tuple[str, ...] = (DAILY_SERIES_TICKER, WEEKLY_SERIES_TICKER, PERP_MARKET_TICKER)
 FORBIDDEN_FOREIGN_SERIES_PREFIXES: Tuple[str, ...] = (
     "KXGOLD",
     "KXGOLDD",
@@ -180,6 +188,25 @@ def assert_amzn_ticker_isolation(
         raise ValueError(
             f"ایزولاسیون اکانت مشترک کالشی: تیکر '{ticker}' متعلق به سری آمازون ({DAILY_SERIES_TICKER}/{WEEKLY_SERIES_TICKER}) نیست "
             "و هرگونه عملیات سفارش روی مارکت‌های دیگر (مانند طلا یا نقره) مطلقاً مسدود است."
+        )
+
+
+def is_amzn_perp_ticker(ticker: Optional[str]) -> bool:
+    """
+    Strict shared-Kalshi-account isolation predicate for Kalshi Margin / Perps API:
+    Returns `True` ONLY when `ticker` is the exact Amazon perpetual contract `KXAMZNPERP`.
+    """
+    t = str(ticker or "").strip().upper()
+    return t == PERP_MARKET_TICKER
+
+
+def assert_amzn_perp_ticker_isolation(ticker: Optional[str]) -> None:
+    """
+    Raise `ValueError` if any Kalshi Margin / Perps operation targets anything other than `KXAMZNPERP`.
+    """
+    if not is_amzn_perp_ticker(ticker):
+        raise ValueError(
+            f"ایزولاسیون اکانت مشترک پرپ کالشی: تیکر '{ticker}' مجاز نیست؛ این سرویس منحصراً مجاز به معامله روی '{PERP_MARKET_TICKER}' با پیشوند '{CLIENT_ORDER_ID_PREFIX}' است."
         )
 
 

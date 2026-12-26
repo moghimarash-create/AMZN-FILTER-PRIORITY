@@ -14,6 +14,7 @@ import {
 import { AutoRunResponse, KalshiScalingMode, TimeframeMode } from '../types';
 import { CollapsibleBox } from './CollapsibleBox';
 import { KalshiTargetLadderPanel } from './KalshiTargetLadderPanel';
+import { PerpPlaybookPanel } from './PerpPlaybookPanel';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
 interface Props {
@@ -38,6 +39,7 @@ export const AutoRunTab: React.FC<Props> = ({
   activeChainId,
   onSelectChainId,
   onSwitchTimeframe,
+  targetDate,
   onChangeTargetDate,
   data,
   onCopyToManualFilters,
@@ -220,6 +222,13 @@ export const AutoRunTab: React.FC<Props> = ({
           </span>
         </div>
       )}
+
+      {/* KXAMZNPERP 32-Pattern Fixed Weekly Playbook & Simple Delta Rebalance Panel */}
+      <PerpPlaybookPanel
+        profileId={data?.profile_id}
+        targetDate={targetDate}
+        onChangeTargetDate={onChangeTargetDate}
+      />
 
       {/* Box 1: Collapsible Progressive Narrowing Trace Table OR Ensemble Member Status Table */}
       <CollapsibleBox

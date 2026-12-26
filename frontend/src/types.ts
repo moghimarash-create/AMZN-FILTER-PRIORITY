@@ -1384,6 +1384,9 @@ export interface AutoPilotConfig {
   gift_boost_atr?: number;
   phase2_anchor_migrated?: boolean;
   dual_pullback_v1_migrated?: boolean;
+  perp_enabled?: boolean;
+  perp_block_mode?: PerpBlockMode;
+  perp_base_budget_usd?: number;
 }
 
 export interface AutoPilotPhase2Telemetry {
@@ -1700,5 +1703,248 @@ export interface DailyReportsResponse {
   kpi_summary: DailyReportsKpiSummary;
   reports: DailyPositionReport[];
 }
+
+// ---- KXAMZNPERP 32-Pattern Fixed Weekly Playbook & Simple Delta Rebalance Types ----
+export type PerpBlockMode = 'TWO_WAY_FLIP' | 'ONE_WAY_WAIT';
+export type PerpPatternCategory = 'TREND_HOLD' | 'BLOCK_INFLECTION' | 'ZIGZAG_SKIP';
+
+export interface PerpPlaybookDayItem {
+  day_index: number;
+  date: string;
+  weekday: string;
+  weekday_fa: string;
+  predicted_dir: 'UP' | 'DOWN';
+  letter: 'U' | 'D';
+  agree_count: number;
+  total_members: number;
+  vote_ratio_label: string;
+  win_rate_pct: number;
+  actual_dir: string;
+  shape_role: 'A' | 'C';
+  contiguous_block_len: number;
+  target_sign: -1 | 0 | 1;
+  target_position: 'LONG' | 'SHORT' | 'FLAT';
+  target_position_fa: string;
+  target_leverage: number;
+  signed_leverage: number;
+  action_tag: string;
+  note_fa: string;
+  is_selected_day?: boolean;
+  target_contracts?: number;
+  target_shares_equiv?: number;
+  target_notional_usd?: number;
+}
+
+export interface PerpPlaybookPlan {
+  strategy_id: string;
+  ticker: string;
+  stop_loss: null;
+  max_safe_leverage: number;
+  exchange_max_leverage?: number;
+  block_mode: PerpBlockMode;
+  block_mode_label_fa: string;
+  trading_days_count: number;
+  up_days_count: number;
+  down_days_count: number;
+  tie_broken_by_weekly: boolean;
+  weekly_tie_dir: 'UP' | 'DOWN';
+  maj_dir: 'UP' | 'DOWN';
+  maj_sign: -1 | 0 | 1;
+  pattern_code: string;
+  shape_code: string;
+  a_count: number;
+  c_count: number;
+  category: PerpPatternCategory;
+  category_label_fa: string;
+  command: string;
+  command_label_fa: string;
+  active_day_index: number | null;
+  active_day_plan: PerpPlaybookDayItem | null;
+  days: PerpPlaybookDayItem[];
+}
+
+export interface PerpQuoteSnapshot {
+  ok: boolean;
+  api_reachable: boolean;
+  api_error: string | null;
+  ticker: string;
+  market_id?: number | null;
+  status: string;
+  is_open: boolean;
+  is_pre_open: boolean;
+  next_open_ts?: string | null;
+  contract_size: number;
+  minimum_quantity: number;
+  tick_size: number;
+  fractional_trading_enabled: boolean;
+  exchange_max_leverage: number;
+  hard_cap_leverage: number;
+  maker_fee_rate: number;
+  contract_mark_price: number;
+  share_price_usd: number;
+  best_bid_contract: number | null;
+  best_ask_contract: number | null;
+  best_bid_share: number | null;
+  best_ask_share: number | null;
+  price_source: string;
+  kalshi_url: string;
+}
+
+export interface PerpPaperTradeHistoryItem {
+  order_id: string;
+  client_order_id: string;
+  timestamp: string;
+  target_date: string;
+  pattern_code: string;
+  category: string;
+  ticker: string;
+  side: 'bid' | 'ask';
+  count: string;
+  delta_contracts: number;
+  prev_contracts: number;
+  new_contracts: number;
+  fill_contract_price: number;
+  fill_share_price: number;
+  target_leverage: number;
+  fee_usd: number;
+  realized_gross_delta_usd: number;
+  mode: string;
+  post_only: boolean;
+}
+
+export interface PerpPaperLedgerSnapshot {
+  mode: 'DRY_RUN';
+  ticker: string;
+  position_sign: -1 | 0 | 1;
+  position_label: 'LONG' | 'SHORT' | 'FLAT';
+  position_label_fa: string;
+  current_contracts: number;
+  current_shares_equiv: number;
+  contract_size: number;
+  avg_entry_contract_price: number;
+  avg_entry_share_price: number;
+  mark_contract_price: number;
+  mark_share_price: number;
+  position_notional_usd: number;
+  base_budget_usd: number;
+  current_leverage: number;
+  max_safe_leverage: number;
+  unrealized_pnl_usd: number;
+  gross_realized_pnl_usd: number;
+  total_fees_usd: number;
+  realized_pnl_usd: number;
+  net_total_pnl_usd: number;
+  maker_fee_rate_pct: number;
+  active_target_sign: number;
+  active_target_leverage: number;
+  trades_count: number;
+  last_rebalance_date: string | null;
+  last_pattern_code: string | null;
+  last_category: string | null;
+  updated_at: string | null;
+  history: PerpPaperTradeHistoryItem[];
+}
+
+export interface PerpLiveAccountSnapshot {
+  connected: boolean;
+  margin_enabled: boolean;
+  ticker: string;
+  settled_funds_usd: number | null;
+  account_equity_usd: number | null;
+  available_balance_usd: number | null;
+  current_contracts: number;
+  entry_contract_price: number;
+  unrealized_pnl_usd: number;
+  margin_used_usd: number;
+  resting_orders: Array<{
+    order_id: string;
+    client_order_id: string;
+    ticker: string;
+    side: string;
+    price: string;
+    fill_count: string;
+    remaining_count: string;
+  }>;
+  error: string | null;
+}
+
+export interface PerpDeltaPlan {
+  ok: boolean;
+  action: 'HOLD' | 'REBALANCE_BID' | 'REBALANCE_ASK' | 'SKIP_INVALID_PRICE' | string;
+  reason_fa?: string;
+  ticker?: string;
+  target_sign?: number;
+  target_leverage?: number;
+  base_budget_usd?: number;
+  share_price_usd?: number;
+  contract_size?: number;
+  contract_price_usd?: number;
+  contract_step?: number;
+  current_contracts: number;
+  target_contracts: number;
+  target_shares_equiv?: number;
+  target_notional_usd?: number;
+  effective_target_leverage?: number;
+  delta_contracts: number;
+  should_trade: boolean;
+  order_side: 'bid' | 'ask' | null;
+  order_count: number;
+  order_count_str: string;
+  estimated_maker_fee_usd: number;
+}
+
+export interface PerpAvailableWeekItem {
+  week_monday: string;
+  first_date: string;
+  last_date: string;
+  status: 'SETTLED' | 'PENDING';
+}
+
+export interface PerpPlaybookSnapshot {
+  has_dataset: boolean;
+  strategy_id: string;
+  ticker: string;
+  profile_id: string;
+  execution_mode: AutoPilotExecutionMode;
+  autopilot_enabled: boolean;
+  perp_enabled: boolean;
+  block_mode: PerpBlockMode;
+  base_budget_usd: number;
+  max_safe_leverage?: number;
+  week_monday: string | null;
+  week_friday: string | null;
+  selected_date?: string | null;
+  weekly_row_date: string | null;
+  weekly_tie_signal?: {
+    chain_id: string;
+    predicted_dir: 'UP' | 'DOWN';
+    vote_ratio_label?: string | null;
+    win_rate_pct?: number | null;
+  };
+  holiday_skipped_dates: string[];
+  available_weeks: PerpAvailableWeekItem[];
+  playbook: PerpPlaybookPlan;
+  quote: PerpQuoteSnapshot;
+  paper_ledger: PerpPaperLedgerSnapshot;
+  live_account: PerpLiveAccountSnapshot;
+  delta_preview: PerpDeltaPlan;
+}
+
+export interface PerpPlaybookSnapshotResponse extends PerpPlaybookSnapshot {
+  ok: boolean;
+}
+
+export interface PerpRebalanceResponse {
+  ok: boolean;
+  mode: AutoPilotExecutionMode;
+  executed: boolean;
+  action: string;
+  message_fa: string;
+  delta_plan: PerpDeltaPlan;
+  ledger?: PerpPaperLedgerSnapshot;
+  playbook: PerpPlaybookPlan;
+  snapshot: PerpPlaybookSnapshot;
+}
+
 
 

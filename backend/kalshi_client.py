@@ -34,22 +34,34 @@ from .asset_config import (
     DEFAULT_LIVE_IMPLIED_MOVE_USD,
     MAX_LIVE_IMPLIED_MOVE_USD,
     MIN_LIVE_IMPLIED_MOVE_USD,
+    PERP_DEFAULT_CONTRACT_SIZE,
+    PERP_DEFAULT_MIN_QTY,
+    PERP_DEFAULT_TICK_SIZE,
+    PERP_EXCHANGE_MAX_LEVERAGE,
+    PERP_MAKER_FEE_RATE,
+    PERP_MARKET_TICKER,
+    PERP_MAX_SAFE_LEVERAGE,
     PRICE_DECIMALS,
     STRIKE_STEP_USD,
     WEEKLY_SERIES_TICKER,
     WEEKLY_STRIKE_STEP_USD,
+    assert_amzn_perp_ticker_isolation,
     assert_silver_ticker_isolation,
+    is_amzn_perp_ticker,
     is_forbidden_foreign_client_order_id,
     is_silver_series_ticker,
+    normalize_and_assert_amzn_client_order_id,
     normalize_and_assert_silver_client_order_id,
 )
 
 NY_TZ = ZoneInfo("America/New_York")
 
 PROD_PRIMARY_BASE_URL = "https://external-api.kalshi.com/trade-api/v2"
+PROD_MARGIN_READ_BASE_URL = "https://external-api-read.kalshi.com/trade-api/v2"
 PROD_FALLBACK_BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
 
 DEMO_PRIMARY_BASE_URL = "https://external-api.demo.kalshi.co/trade-api/v2"
+DEMO_MARGIN_READ_BASE_URL = "https://external-api-read.demo.kalshi.co/trade-api/v2"
 DEMO_FALLBACK_BASE_URL = "https://demo-api.kalshi.co/trade-api/v2"
 
 DEFAULT_PAPER_BANKROLL_USD = 1000.0
@@ -1415,8 +1427,17 @@ class KalshiTradingManager:
         on network errors and fresh millisecond signature generation right at dispatch time.
         """
         cfg = self._resolve_credentials_and_settings()
-        base_urls = self.get_base_urls(env_override or cfg["env"])
+        eff_env = (env_override or cfg["env"]).lower()
+        base_urls = list(self.get_base_urls(eff_env))
         rel_path = endpoint_path if endpoint_path.startswith("/") else f"/{endpoint_path}"
+        if (
+            rel_path.startswith("/margin/")
+            and method.upper() == "GET"
+            and not os.environ.get("KALSHI_BASE_URL", "").strip()
+        ):
+            margin_read_host = DEMO_MARGIN_READ_BASE_URL if eff_env == "demo" else PROD_MARGIN_READ_BASE_URL
+            if margin_read_host not in base_urls:
+                base_urls.insert(0, margin_read_host)
 
         if authenticated and not cfg["has_credentials"]:
             raise PermissionError(
@@ -6227,4 +6248,576 @@ class KalshiTradingManager:
             "kalshi_response": resp,
             "message": f"سفارش باز آمازون کالشی ({oid[:8]}...) با موفقیت لغو شد.",
         }
+
+    # ---- Official Kalshi Margin / Perps REST API (`KXAMZNPERP` · `/trade-api/v2/margin/*`) ----
+    @staticmethod
+    def _sanitize_perp_price(raw_price: Any, raw_size: Any = None) -> Optional[float]:
+        """
+        Parse a fixed-point dollar price from `/margin/markets/KXAMZNPERP`, filtering out
+        Kalshi's empty-book `INT64_MAX * 1e-4` sentinel (`922337203685477.5807`) and zero-size quotes.
+        """
+        if raw_price is None:
+            return None
+        if raw_size is not None:
+            try:
+                if float(raw_size) <= 0.0:
+                    return None
+            except (TypeError, ValueError):
+                return None
+        try:
+            val = float(raw_price)
+        except (TypeError, ValueError):
+            return None
+        if math.isnan(val) or math.isinf(val) or val <= 0.0 or val >= 1_000_000.0:
+            return None
+        return round(val, 4)
+
+    def fetch_perp_market_snapshot(
+        self,
+        *,
+        fallback_share_price: Optional[float] = None,
+        fallback_source: str = "PARQUET_P0_FALLBACK",
+        force_refresh: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Fetch live `GET /trade-api/v2/margin/markets/KXAMZNPERP` and
+        `GET /trade-api/v2/margin/markets/KXAMZNPERP/orderbook` with 100% graceful fallback
+        onto Yahoo Finance / Excel `P0` share price when offline or outside market hours.
+        """
+        fb_share = 0.0
+        if fallback_share_price is not None:
+            try:
+                cand = float(fallback_share_price)
+                if math.isfinite(cand) and cand > 0.0:
+                    fb_share = round(cand, 2)
+            except (TypeError, ValueError):
+                fb_share = 0.0
+
+        mkt_obj: Dict[str, Any] = {}
+        ob_obj: Dict[str, Any] = {}
+        api_error: Optional[str] = None
+        api_ok = False
+
+        try:
+            mkt_resp = self._cached_public_get(
+                cache_key=f"margin_market:{PERP_MARKET_TICKER}",
+                endpoint_path=f"/margin/markets/{PERP_MARKET_TICKER}",
+                force_refresh=force_refresh,
+            )
+            if isinstance(mkt_resp, dict):
+                mkt_obj = mkt_resp.get("market") if isinstance(mkt_resp.get("market"), dict) else mkt_resp
+                if str(mkt_obj.get("ticker") or "").upper() == PERP_MARKET_TICKER:
+                    api_ok = True
+        except Exception as exc:
+            api_error = str(exc)
+
+        if api_ok:
+            try:
+                ob_resp = self._cached_public_get(
+                    cache_key=f"margin_orderbook:{PERP_MARKET_TICKER}",
+                    endpoint_path=f"/margin/markets/{PERP_MARKET_TICKER}/orderbook",
+                    force_refresh=force_refresh,
+                )
+                if isinstance(ob_resp, dict):
+                    ob_obj = ob_resp.get("orderbook") if isinstance(ob_resp.get("orderbook"), dict) else {}
+            except Exception:
+                ob_obj = {}
+
+        def _pos_float(v: Any, default: float) -> float:
+            try:
+                f = float(v)
+                return f if (math.isfinite(f) and f > 0.0) else default
+            except (TypeError, ValueError):
+                return default
+
+        contract_size = _pos_float(mkt_obj.get("contract_size"), PERP_DEFAULT_CONTRACT_SIZE)
+        underlying_mult = _pos_float(mkt_obj.get("underlying_multiplier"), 1.0)
+        unit_scale = round(contract_size * underlying_mult, 6)
+        if unit_scale <= 0.0:
+            unit_scale = PERP_DEFAULT_CONTRACT_SIZE
+
+        min_qty = _pos_float(mkt_obj.get("minimum_quantity"), PERP_DEFAULT_MIN_QTY)
+        tick_size = _pos_float(mkt_obj.get("tick_size"), PERP_DEFAULT_TICK_SIZE)
+        fractional_enabled = bool(mkt_obj.get("fractional_trading_enabled", True))
+        if not fractional_enabled and min_qty < 1.0:
+            min_qty = 1.0
+        exchange_max_lev = round(_pos_float(mkt_obj.get("leverage_estimate"), PERP_EXCHANGE_MAX_LEVERAGE), 2)
+
+        sched = mkt_obj.get("schedule") if isinstance(mkt_obj.get("schedule"), dict) else {}
+        is_open = bool(sched.get("is_open", False)) if sched else (str(mkt_obj.get("status") or "").lower() == "active")
+        is_pre_open = bool(sched.get("is_pre_open", False)) if sched else False
+
+        best_bid = self._sanitize_perp_price(mkt_obj.get("bid"), mkt_obj.get("bid_size_fp"))
+        best_ask = self._sanitize_perp_price(mkt_obj.get("ask"), mkt_obj.get("ask_size_fp"))
+
+        # Check orderbook levels if top-level bid/ask missing
+        raw_bids = ob_obj.get("bids") if isinstance(ob_obj.get("bids"), list) else []
+        raw_asks = ob_obj.get("asks") if isinstance(ob_obj.get("asks"), list) else []
+        parsed_bids: List[Tuple[float, float]] = []
+        parsed_asks: List[Tuple[float, float]] = []
+        for entry in raw_bids:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                px = self._sanitize_perp_price(entry[0], entry[1])
+                if px is not None:
+                    parsed_bids.append((px, _pos_float(entry[1], 0.0)))
+        for entry in raw_asks:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                px = self._sanitize_perp_price(entry[0], entry[1])
+                if px is not None:
+                    parsed_asks.append((px, _pos_float(entry[1], 0.0)))
+        if parsed_bids:
+            parsed_bids.sort(key=lambda x: x[0], reverse=True)
+            if best_bid is None:
+                best_bid = parsed_bids[0][0]
+        if parsed_asks:
+            parsed_asks.sort(key=lambda x: x[0])
+            if best_ask is None:
+                best_ask = parsed_asks[0][0]
+
+        last_px = self._sanitize_perp_price(mkt_obj.get("price"))
+        settle_mark = self._sanitize_perp_price(
+            (mkt_obj.get("settlement_mark_price") or {}).get("price")
+            if isinstance(mkt_obj.get("settlement_mark_price"), dict)
+            else None
+        )
+        ref_mark = self._sanitize_perp_price(
+            (mkt_obj.get("reference_price") or {}).get("price")
+            if isinstance(mkt_obj.get("reference_price"), dict)
+            else None
+        )
+        liq_mark = self._sanitize_perp_price(
+            (mkt_obj.get("liquidation_mark_price") or {}).get("price")
+            if isinstance(mkt_obj.get("liquidation_mark_price"), dict)
+            else None
+        )
+        mid_px = (
+            round((best_bid + best_ask) / 2.0, 4)
+            if (best_bid is not None and best_ask is not None and best_ask >= best_bid)
+            else None
+        )
+
+        kalshi_contract_px = mid_px or last_px or settle_mark or ref_mark or liq_mark
+        if kalshi_contract_px is not None and kalshi_contract_px > 0.0:
+            contract_mark_price = round(kalshi_contract_px, 4)
+            share_price_usd = round(contract_mark_price / unit_scale, 2)
+            price_source = "KALSHI_PERP_LIVE" if is_open else "KALSHI_PERP_MARK"
+        elif fb_share > 0.0:
+            share_price_usd = fb_share
+            contract_mark_price = round(fb_share * unit_scale, 4)
+            price_source = fallback_source
+        else:
+            share_price_usd = 0.0
+            contract_mark_price = 0.0
+            price_source = "UNAVAILABLE"
+
+        return {
+            "ok": share_price_usd > 0.0,
+            "api_reachable": api_ok,
+            "api_error": api_error,
+            "ticker": PERP_MARKET_TICKER,
+            "market_id": mkt_obj.get("market_id"),
+            "status": str(mkt_obj.get("status") or ("active" if api_ok else "fallback")),
+            "is_open": is_open,
+            "is_pre_open": is_pre_open,
+            "next_open_ts": sched.get("next_open_ts") if sched else None,
+            "contract_size": unit_scale,
+            "minimum_quantity": min_qty,
+            "tick_size": tick_size,
+            "fractional_trading_enabled": fractional_enabled,
+            "exchange_max_leverage": exchange_max_lev,
+            "hard_cap_leverage": PERP_MAX_SAFE_LEVERAGE,
+            "maker_fee_rate": PERP_MAKER_FEE_RATE,
+            "contract_mark_price": contract_mark_price,
+            "share_price_usd": share_price_usd,
+            "best_bid_contract": best_bid,
+            "best_ask_contract": best_ask,
+            "best_bid_share": round(best_bid / unit_scale, 2) if best_bid else None,
+            "best_ask_share": round(best_ask / unit_scale, 2) if best_ask else None,
+            "reference_contract_price": ref_mark,
+            "settlement_mark_contract_price": settle_mark,
+            "price_source": price_source,
+            "bids_top5": [[round(p, 4), round(q, 2)] for p, q in parsed_bids[:5]],
+            "asks_top5": [[round(p, 4), round(q, 2)] for p, q in parsed_asks[:5]],
+            "kalshi_url": "https://kalshi.com/perps/kxamznperp",
+        }
+
+    def fetch_perp_account_state(self) -> Dict[str, Any]:
+        """
+        Read authenticated Kalshi Margin account balance (`GET /margin/balance`),
+        `KXAMZNPERP`-isolated position (`GET /margin/positions`), and `afp-*` resting orders
+        (`GET /margin/orders?ticker=KXAMZNPERP&status=resting`).
+        """
+        cfg = self._resolve_credentials_and_settings()
+        if not cfg["has_credentials"]:
+            return {
+                "connected": False,
+                "margin_enabled": False,
+                "ticker": PERP_MARKET_TICKER,
+                "settled_funds_usd": None,
+                "account_equity_usd": None,
+                "available_balance_usd": None,
+                "current_contracts": 0.0,
+                "entry_contract_price": 0.0,
+                "unrealized_pnl_usd": 0.0,
+                "margin_used_usd": 0.0,
+                "resting_orders": [],
+                "error": None,
+            }
+
+        settled_funds: Optional[float] = None
+        account_equity: Optional[float] = None
+        available_balance: Optional[float] = None
+        margin_enabled = False
+        err_msg: Optional[str] = None
+
+        try:
+            bal_resp = self._request_kalshi(
+                method="GET",
+                endpoint_path="/margin/balance",
+                params={"compute_available_balance": "true"},
+                authenticated=True,
+            )
+            margin_enabled = True
+            if bal_resp.get("settled_funds") is not None:
+                settled_funds = round(float(bal_resp["settled_funds"]), 2)
+            subs = bal_resp.get("subaccount_balances") or []
+            if subs and isinstance(subs[0], dict):
+                primary = next((s for s in subs if int(s.get("subaccount") or 0) == 0), subs[0])
+                if primary.get("account_equity") is not None:
+                    account_equity = round(float(primary["account_equity"]), 2)
+                if primary.get("available_balance") is not None:
+                    available_balance = round(float(primary["available_balance"]), 2)
+        except Exception as exc:
+            err_msg = str(exc)
+
+        cur_contracts = 0.0
+        entry_px = 0.0
+        unreal_pnl = 0.0
+        margin_used = 0.0
+        if margin_enabled:
+            try:
+                pos_resp = self._request_kalshi(
+                    method="GET",
+                    endpoint_path="/margin/positions",
+                    authenticated=True,
+                )
+                for p in pos_resp.get("positions") or []:
+                    if not isinstance(p, dict):
+                        continue
+                    tkr = str(p.get("market_ticker") or p.get("ticker") or "").strip().upper()
+                    # Strict shared-account isolation: ONLY touch KXAMZNPERP!
+                    if not is_amzn_perp_ticker(tkr):
+                        continue
+                    cur_contracts = round(float(p.get("position") or 0.0), 4)
+                    entry_px = round(float(p.get("entry_price") or 0.0), 4)
+                    unreal_pnl = round(float(p.get("unrealized_pnl") or 0.0), 4)
+                    margin_used = round(float(p.get("margin_used") or 0.0), 4)
+                    break
+            except Exception as exc:
+                if not err_msg:
+                    err_msg = str(exc)
+
+        resting_orders: List[Dict[str, Any]] = []
+        if margin_enabled:
+            try:
+                ord_resp = self._request_kalshi(
+                    method="GET",
+                    endpoint_path="/margin/orders",
+                    params={"ticker": PERP_MARKET_TICKER, "status": "resting", "limit": 100},
+                    authenticated=True,
+                )
+                for o in ord_resp.get("orders") or []:
+                    if not isinstance(o, dict):
+                        continue
+                    o_tkr = str(o.get("ticker") or "").strip().upper()
+                    o_cid = str(o.get("client_order_id") or "").strip()
+                    if not is_amzn_perp_ticker(o_tkr) or is_forbidden_foreign_client_order_id(o_cid):
+                        continue
+                    rem_cnt = float(o.get("remaining_count") or 0.0)
+                    if rem_cnt <= 0.0:
+                        continue
+                    resting_orders.append(
+                        {
+                            "order_id": o.get("order_id"),
+                            "client_order_id": o_cid,
+                            "ticker": o_tkr,
+                            "side": o.get("side"),
+                            "price": o.get("price"),
+                            "fill_count": o.get("fill_count"),
+                            "remaining_count": o.get("remaining_count"),
+                            "created_time": o.get("created_time"),
+                        }
+                    )
+            except Exception:
+                pass
+
+        return {
+            "connected": True,
+            "margin_enabled": margin_enabled,
+            "ticker": PERP_MARKET_TICKER,
+            "settled_funds_usd": settled_funds,
+            "account_equity_usd": account_equity,
+            "available_balance_usd": available_balance,
+            "current_contracts": cur_contracts,
+            "entry_contract_price": entry_px,
+            "unrealized_pnl_usd": round(unreal_pnl, 2),
+            "margin_used_usd": round(margin_used, 2),
+            "resting_orders": resting_orders,
+            "error": err_msg,
+        }
+
+    def compute_perp_maker_first_prices(
+        self,
+        *,
+        side: str,
+        snapshot: Dict[str, Any],
+    ) -> Tuple[float, float]:
+        """
+        Compute `(maker_post_only_price, safe_limit_fallback_price)` in dollars per `KXAMZNPERP` contract,
+        quantized strictly to `tick_size` (`$0.0001`).
+        """
+        from .perp_playbook import quantize_price_to_tick
+
+        clean_side = str(side or "").strip().lower()
+        if clean_side not in ("bid", "ask"):
+            raise ValueError(f"جهت سفارش پرپ باید 'bid' یا 'ask' باشد: {side}")
+
+        tick = float(snapshot.get("tick_size") or PERP_DEFAULT_TICK_SIZE)
+        mark = float(snapshot.get("contract_mark_price") or 0.0)
+        best_bid = snapshot.get("best_bid_contract")
+        best_ask = snapshot.get("best_ask_contract")
+        bid_f = float(best_bid) if (best_bid is not None and float(best_bid) > 0.0) else None
+        ask_f = float(best_ask) if (best_ask is not None and float(best_ask) > 0.0) else None
+
+        if mark <= 0.0:
+            if bid_f and ask_f and ask_f >= bid_f:
+                mark = round((bid_f + ask_f) / 2.0, 4)
+            elif bid_f:
+                mark = bid_f
+            elif ask_f:
+                mark = ask_f
+            else:
+                raise ValueError("قیمت معتبر KXAMZNPERP برای محاسبه قیمت سفارش وجود ندارد.")
+
+        if clean_side == "bid":
+            if bid_f is not None and ask_f is not None and ask_f > bid_f:
+                maker_raw = min(bid_f + tick, ask_f - tick) if (ask_f - bid_f) >= (2.0 * tick - 1e-9) else bid_f
+                fallback_raw = min(ask_f, mark * 1.005)
+            elif bid_f is not None:
+                maker_raw = bid_f
+                fallback_raw = max(bid_f, mark * 1.001)
+            elif ask_f is not None:
+                maker_raw = max(tick, ask_f - tick)
+                fallback_raw = ask_f
+            else:
+                maker_raw = mark
+                fallback_raw = mark * 1.001
+        else:
+            if bid_f is not None and ask_f is not None and ask_f > bid_f:
+                maker_raw = max(ask_f - tick, bid_f + tick) if (ask_f - bid_f) >= (2.0 * tick - 1e-9) else ask_f
+                fallback_raw = max(bid_f, mark * 0.995)
+            elif ask_f is not None:
+                maker_raw = ask_f
+                fallback_raw = min(ask_f, mark * 0.999)
+            elif bid_f is not None:
+                maker_raw = bid_f + tick
+                fallback_raw = bid_f
+            else:
+                maker_raw = mark
+                fallback_raw = max(tick, mark * 0.999)
+
+        return (
+            quantize_price_to_tick(maker_raw, tick),
+            quantize_price_to_tick(fallback_raw, tick),
+        )
+
+    def place_perp_maker_first_order(
+        self,
+        *,
+        side: str,
+        count: float,
+        snapshot: Dict[str, Any],
+        client_order_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Submit a LIVE `KXAMZNPERP` Margin order (`POST /trade-api/v2/margin/orders`) using Maker-First:
+          1. Try `post_only=True` at best non-crossing quote (`afp-perp-mkr-...`).
+          2. If Kalshi rejects `post_only` with `post only cross`, fall back cleanly to a safe bounded
+             limit order (`post_only=False`, `afp-perp-lim-...`).
+        """
+        min_qty = float(snapshot.get("minimum_quantity") or PERP_DEFAULT_MIN_QTY)
+        tick = float(snapshot.get("tick_size") or PERP_DEFAULT_TICK_SIZE)
+        frac_ok = bool(snapshot.get("fractional_trading_enabled", True))
+        maker_px, fallback_px = self.compute_perp_maker_first_prices(side=side, snapshot=snapshot)
+
+        mkr_cid = normalize_and_assert_amzn_client_order_id(
+            client_order_id,
+            f"perp-mkr-{uuid.uuid4().hex[:12]}",
+        )
+        mkr_payload = build_v2_margin_perp_order_payload(
+            ticker=PERP_MARKET_TICKER,
+            side=side,
+            count=count,
+            price=maker_px,
+            time_in_force="good_till_canceled",
+            post_only=True,
+            client_order_id=mkr_cid,
+            minimum_quantity=min_qty,
+            tick_size=tick,
+            fractional_trading_enabled=frac_ok,
+        )
+
+        try:
+            resp = self._request_kalshi(
+                method="POST",
+                endpoint_path="/margin/orders",
+                json_body=mkr_payload,
+                authenticated=True,
+            )
+            return {
+                "ok": True,
+                "execution_style": "MAKER_POST_ONLY",
+                "request_payload": mkr_payload,
+                "kalshi_response": resp,
+            }
+        except Exception as exc:
+            err_low = str(exc).lower()
+            if "post only" not in err_low and "post_only" not in err_low and "cross" not in err_low:
+                raise
+
+        lim_cid = f"{CLIENT_ORDER_ID_PREFIX}-perp-lim-{uuid.uuid4().hex[:12]}"
+        lim_payload = build_v2_margin_perp_order_payload(
+            ticker=PERP_MARKET_TICKER,
+            side=side,
+            count=count,
+            price=fallback_px,
+            time_in_force="good_till_canceled",
+            post_only=False,
+            client_order_id=lim_cid,
+            minimum_quantity=min_qty,
+            tick_size=tick,
+            fractional_trading_enabled=frac_ok,
+        )
+        resp_fb = self._request_kalshi(
+            method="POST",
+            endpoint_path="/margin/orders",
+            json_body=lim_payload,
+            authenticated=True,
+        )
+        return {
+            "ok": True,
+            "execution_style": "SAFE_LIMIT_FALLBACK",
+            "request_payload": lim_payload,
+            "kalshi_response": resp_fb,
+        }
+
+    def cancel_perp_order(self, order_id: str) -> Dict[str, Any]:
+        """
+        Cancel a live resting `KXAMZNPERP` order (`DELETE /trade-api/v2/margin/orders/{order_id}`),
+        verifying `ticker == 'KXAMZNPERP'` and `afp-*` isolation via `GET /margin/orders/{order_id}` first.
+        """
+        oid = str(order_id or "").strip()
+        if not oid:
+            raise ValueError("شناسه سفارش پرپ (`order_id`) الزامی است.")
+
+        ord_check = self._request_kalshi(
+            method="GET",
+            endpoint_path=f"/margin/orders/{oid}",
+            authenticated=True,
+        )
+        ord_obj = ord_check.get("order") if isinstance(ord_check.get("order"), dict) else ord_check
+        live_tkr = str(ord_obj.get("ticker") or "").strip().upper()
+        live_cid = str(ord_obj.get("client_order_id") or "").strip()
+        assert_amzn_perp_ticker_isolation(live_tkr)
+        if is_forbidden_foreign_client_order_id(live_cid):
+            raise ValueError(
+                f"ایزولاسیون اکانت مشترک پرپ کالشی: سفارش '{oid}' دارای پیشوند سرویس دیگر ('{live_cid}') است و لغو آن مسدود شد."
+            )
+
+        resp = self._request_kalshi(
+            method="DELETE",
+            endpoint_path=f"/margin/orders/{oid}",
+            authenticated=True,
+        )
+        return {
+            "ok": True,
+            "mode": "live",
+            "order_id": oid,
+            "ticker": PERP_MARKET_TICKER,
+            "kalshi_response": resp,
+            "message": f"سفارش پرپ {PERP_MARKET_TICKER} ({oid[:8]}...) با موفقیت لغو شد.",
+        }
+
+
+def build_v2_margin_perp_order_payload(
+    *,
+    ticker: str = PERP_MARKET_TICKER,
+    side: str,
+    count: float | str,
+    price: float | str,
+    time_in_force: str = "good_till_canceled",
+    post_only: bool = True,
+    client_order_id: Optional[str] = None,
+    self_trade_prevention_type: str = "taker_at_cross",
+    minimum_quantity: float = PERP_DEFAULT_MIN_QTY,
+    tick_size: float = PERP_DEFAULT_TICK_SIZE,
+    fractional_trading_enabled: bool = True,
+) -> Dict[str, Any]:
+    """
+    Build and validate an official Kalshi Perps / Margin `POST /trade-api/v2/margin/orders` payload.
+    Strictly enforces `ticker == 'KXAMZNPERP'` and `client_order_id` starting with `'afp-'`.
+    """
+    from .perp_playbook import quantize_down_to_step, quantize_price_to_tick
+
+    clean_ticker = str(ticker or "").strip().upper()
+    assert_amzn_perp_ticker_isolation(clean_ticker)
+    cid = normalize_and_assert_amzn_client_order_id(
+        client_order_id,
+        f"perp-{uuid.uuid4().hex[:14]}",
+    )
+
+    clean_side = str(side or "").strip().lower()
+    if clean_side not in ("bid", "ask"):
+        raise ValueError(f"فیلد side در پرپ کالشی باید 'bid' یا 'ask' باشد: {side}")
+
+    clean_tif = str(time_in_force or "good_till_canceled").strip().lower()
+    if clean_tif not in ("good_till_canceled", "immediate_or_cancel", "fill_or_kill"):
+        raise ValueError(f"مقدار time_in_force نامعتبر است: {time_in_force}")
+
+    clean_stp = str(self_trade_prevention_type or "taker_at_cross").strip().lower()
+    if clean_stp not in ("taker_at_cross", "maker"):
+        raise ValueError(f"مقدار self_trade_prevention_type نامعتبر است: {self_trade_prevention_type}")
+
+    try:
+        raw_cnt = float(count)
+    except (TypeError, ValueError):
+        raise ValueError(f"تعداد قرارداد پرپ نامعتبر است: {count}")
+    min_q = max(1.0 if not fractional_trading_enabled else 0.01, float(minimum_quantity or PERP_DEFAULT_MIN_QTY))
+    step_q = 1.0 if not fractional_trading_enabled else min_q
+    quant_cnt = quantize_down_to_step(raw_cnt, step_q)
+    if not math.isfinite(raw_cnt) or quant_cnt < min_q - 1e-9:
+        raise ValueError(f"تعداد قرارداد پرپ ({count}) کمتر از حداقل مجاز ({min_q:.2f}) است.")
+
+    try:
+        raw_px = float(price)
+    except (TypeError, ValueError):
+        raise ValueError(f"قیمت قرارداد پرپ نامعتبر است: {price}")
+    quant_px = quantize_price_to_tick(raw_px, float(tick_size or PERP_DEFAULT_TICK_SIZE))
+    if not math.isfinite(raw_px) or quant_px <= 0.0:
+        raise ValueError(f"قیمت قرارداد پرپ باید بزرگ‌تر از صفر باشد: {price}")
+
+    count_str = f"{int(round(quant_cnt))}.00" if not fractional_trading_enabled else f"{quant_cnt:.2f}"
+    price_str = f"{quant_px:.4f}"
+
+    return {
+        "ticker": PERP_MARKET_TICKER,
+        "client_order_id": cid,
+        "side": clean_side,
+        "count": count_str,
+        "price": price_str,
+        "time_in_force": clean_tif,
+        "self_trade_prevention_type": clean_stp,
+        "post_only": bool(post_only),
+    }
+
 

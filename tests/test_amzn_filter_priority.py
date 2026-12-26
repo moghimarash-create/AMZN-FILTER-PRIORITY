@@ -2505,3 +2505,560 @@ def test_historical_2012_split_adjusted_amzn_weekly_settlement_and_parquet_auto_
         assert tr_w["cells"]["Close_Price"] == "9.13"
         assert tr_w["cells"]["Price_Change"] == "0.48"
 
+
+def test_kxamznperp_all_32_five_day_and_16_four_day_patterns_deterministic_playbook() -> None:
+    """
+    Exhaustively verify all 32 5-day patterns (2^5) and 16 4-day half-holiday patterns (2^4):
+      - Exact 32-pattern partition: 12 TREND_HOLD + 10 BLOCK_INFLECTION + 10 ZIGZAG_SKIP = 32
+      - Zero stop-loss (`stop_loss is None`) and hard leverage ceiling `0.0 <= target_leverage <= 2.50`
+      - `DDUUU` in `TWO_WAY_FLIP` -> [-1.5, -1.5, +2.5, +2.0, +2.5] vs `ONE_WAY_WAIT` -> [0.0, 0.0, +2.5, +2.0, +2.5]
+      - `DUUUD` isolated 1-day C -> [0.0, +2.5, +2.5, +2.5, 0.0] even in `TWO_WAY_FLIP`
+      - 4-day `UDUD` and `DUDU` -> `ZIGZAG_SKIP` (`NO_TRADE`, `0.0x` on all 4 days)
+      - 4-day `DDUU` and `UUDD` -> `BLOCK_INFLECTION` with 2-2 tie broken by `weekly_tie_dir`
+    """
+    import itertools
+    from backend.perp_playbook import (
+        BLOCK_MODE_ONE_WAY_WAIT,
+        BLOCK_MODE_TWO_WAY_FLIP,
+        CATEGORY_BLOCK_INFLECTION,
+        CATEGORY_TREND_HOLD,
+        CATEGORY_ZIGZAG_SKIP,
+        evaluate_pattern_code,
+        generate_all_32_patterns_catalog,
+    )
+
+    for mode in (BLOCK_MODE_TWO_WAY_FLIP, BLOCK_MODE_ONE_WAY_WAIT):
+        cat32 = generate_all_32_patterns_catalog(block_mode=mode)
+        assert len(cat32) == 32
+        by_cat: Dict[str, List[str]] = {
+            CATEGORY_TREND_HOLD: [],
+            CATEGORY_BLOCK_INFLECTION: [],
+            CATEGORY_ZIGZAG_SKIP: [],
+        }
+        for plan in cat32:
+            assert plan["stop_loss"] is None
+            assert plan["max_safe_leverage"] == 2.50
+            by_cat[plan["category"]].append(plan["pattern_code"])
+            for dp in plan["days"]:
+                assert 0.0 <= dp["target_leverage"] <= 2.50
+                assert abs(dp["signed_leverage"]) <= 2.50
+                if plan["category"] == CATEGORY_ZIGZAG_SKIP:
+                    assert dp["target_leverage"] == 0.0
+                    assert dp["target_sign"] == 0
+
+        assert len(by_cat[CATEGORY_TREND_HOLD]) == 12
+        assert len(by_cat[CATEGORY_BLOCK_INFLECTION]) == 10
+        assert len(by_cat[CATEGORY_ZIGZAG_SKIP]) == 10
+
+        assert set(by_cat[CATEGORY_BLOCK_INFLECTION]) == {
+            "DDUUU",
+            "UUDDD",
+            "UUUDD",
+            "DDDUU",
+            "DUUUD",
+            "UDDDU",
+            "UUDDU",
+            "DDUUD",
+            "UDDUU",
+            "DUUDD",
+        }
+        assert set(by_cat[CATEGORY_ZIGZAG_SKIP]) == {
+            "UDUDU",
+            "DUDUD",
+            "UUDUD",
+            "DDUDU",
+            "UDUUD",
+            "DUDDU",
+            "UDDUD",
+            "DUUDU",
+            "UDUDD",
+            "DUDUU",
+        }
+
+    # Verify 5-0 (2.5x) vs 4-1 (2.0x) full-week hold without mid-week exit
+    p_50 = evaluate_pattern_code("UUUUU")
+    assert p_50["category"] == CATEGORY_TREND_HOLD
+    assert [d["signed_leverage"] for d in p_50["days"]] == [2.5, 2.5, 2.5, 2.5, 2.5]
+
+    p_41 = evaluate_pattern_code("DUUUU")
+    assert p_41["category"] == CATEGORY_TREND_HOLD
+    assert [d["signed_leverage"] for d in p_41["days"]] == [2.0, 2.0, 2.0, 2.0, 2.0]
+
+    p_41_short = evaluate_pattern_code("DDDUD")
+    assert p_41_short["category"] == CATEGORY_TREND_HOLD
+    assert [d["signed_leverage"] for d in p_41_short["days"]] == [-2.0, -2.0, -2.0, -2.0, -2.0]
+
+    # Verify DDUUU in TWO_WAY_FLIP vs ONE_WAY_WAIT (with 3/3 and 2/3 daily consensus)
+    dduuu_flip = evaluate_pattern_code(
+        "DDUUU",
+        agree_counts=[3, 2, 3, 2, 3],
+        block_mode=BLOCK_MODE_TWO_WAY_FLIP,
+    )
+    assert dduuu_flip["category"] == CATEGORY_BLOCK_INFLECTION
+    assert dduuu_flip["maj_dir"] == "UP"
+    assert [d["signed_leverage"] for d in dduuu_flip["days"]] == [-1.5, -1.5, 2.5, 2.0, 2.5]
+
+    dduuu_wait = evaluate_pattern_code(
+        "DDUUU",
+        agree_counts=[3, 2, 3, 2, 3],
+        block_mode=BLOCK_MODE_ONE_WAY_WAIT,
+    )
+    assert dduuu_wait["category"] == CATEGORY_BLOCK_INFLECTION
+    assert [d["signed_leverage"] for d in dduuu_wait["days"]] == [0.0, 0.0, 2.5, 2.0, 2.5]
+
+    # Verify DUUUD isolated 1-day C blocks stay 0.0x even in TWO_WAY_FLIP
+    duuud_flip = evaluate_pattern_code("DUUUD", block_mode=BLOCK_MODE_TWO_WAY_FLIP)
+    assert duuud_flip["category"] == CATEGORY_BLOCK_INFLECTION
+    assert [d["signed_leverage"] for d in duuud_flip["days"]] == [0.0, 2.5, 2.5, 2.5, 0.0]
+
+    # Verify all 16 4-day half-holiday patterns (including UDUD -> ZIGZAG_SKIP 0.0x and DDUU/UUDD -> BLOCK_INFLECTION)
+    for tup4 in itertools.product(("U", "D"), repeat=4):
+        code4 = "".join(tup4)
+        p4 = evaluate_pattern_code(code4, weekly_tie_dir="UP", block_mode=BLOCK_MODE_TWO_WAY_FLIP)
+        assert p4["trading_days_count"] == 4
+        assert p4["stop_loss"] is None
+        for dp in p4["days"]:
+            assert 0.0 <= dp["target_leverage"] <= 2.50
+
+    udud_4d = evaluate_pattern_code("UDUD", weekly_tie_dir="UP")
+    assert udud_4d["category"] == CATEGORY_ZIGZAG_SKIP
+    assert udud_4d["command"] == "NO_TRADE"
+    assert [d["signed_leverage"] for d in udud_4d["days"]] == [0.0, 0.0, 0.0, 0.0]
+
+    dduu_4d_up = evaluate_pattern_code("DDUU", weekly_tie_dir="UP", block_mode=BLOCK_MODE_TWO_WAY_FLIP)
+    assert dduu_4d_up["category"] == CATEGORY_BLOCK_INFLECTION
+    assert dduu_4d_up["tie_broken_by_weekly"] is True
+    assert dduu_4d_up["maj_dir"] == "UP"
+    assert [d["signed_leverage"] for d in dduu_4d_up["days"]] == [-1.5, -1.5, 2.5, 2.5]
+
+
+def test_perp_simple_delta_rebalance_zero_division_guards_and_paper_ledger(tmp_path: Path) -> None:
+    """
+    Verify:
+      1) Complete division-by-zero & invalid-price guards (`0`, `-10`, `NaN`, `Inf`) return
+         `SKIP_INVALID_PRICE` with `delta_contracts == 0.0` and zero exceptions.
+      2) Hard `<= 2.50x` leverage ceiling clamps any higher input (e.g. `4.9x` -> `2.5x`).
+      3) Consecutive aligned days hold position untouched with `$0.00` fee (`HOLD_ALIGNED`).
+      4) `PaperPerpLedger` tracks signed contracts, avg entry, unrealized & realized PnL with `0.02%`
+         Maker fee across open -> aligned hold -> two-way flip -> flat close.
+    """
+    from backend.perp_playbook import PaperPerpLedger, compute_perp_delta_rebalance
+
+    # 1. Zero-division and invalid input guards
+    for bad_px in (0.0, -25.0, float("nan"), float("inf")):
+        res_bad = compute_perp_delta_rebalance(
+            target_sign=1,
+            base_budget_usd=100.0,
+            target_leverage=2.5,
+            share_price_usd=bad_px,
+            current_contracts=12.5,
+        )
+        assert res_bad["ok"] is False
+        assert res_bad["action"] == "SKIP_INVALID_PRICE"
+        assert res_bad["should_trade"] is False
+        assert res_bad["delta_contracts"] == 0.0
+
+    # 2. Hard <= 2.5x clamp & exact 0.02-share contract sizing ($100 * 2.5x = $250 notional;
+    #    at $250/share -> $5.0000/contract -> +50.00 contracts)
+    clamped = compute_perp_delta_rebalance(
+        target_sign=1,
+        base_budget_usd=100.0,
+        target_leverage=4.95,  # Must be clamped strictly to 2.50x!
+        share_price_usd=250.00,
+        current_contracts=0.0,
+        contract_size=0.02,
+        contract_step=0.01,
+    )
+    assert clamped["ok"] is True
+    assert clamped["target_leverage"] == 2.50
+    assert clamped["target_contracts"] == 50.00
+    assert clamped["delta_contracts"] == 50.00
+    assert clamped["order_side"] == "bid"
+    assert clamped["order_count_str"] == "50.00"
+    assert clamped["estimated_maker_fee_usd"] == 0.05  # $250 * 0.0002 = $0.05
+
+    # 3. Persistent PaperPerpLedger lifecycle: SHORT -1.5x -> HOLD -> FLIP LONG +2.5x -> CLOSE 0.0x
+    ledger = PaperPerpLedger(tmp_path / "perp_ledger_test")
+
+    # Day 1 (Mon of DDUUU): Open SHORT -1.5x ($150 notional @ $250/sh = $5.00/ctr -> -30.00 contracts, fee $0.03)
+    d1 = ledger.apply_paper_rebalance(
+        target_date="2026-12-14",
+        pattern_code="DDUUU",
+        category="BLOCK_INFLECTION",
+        target_sign=-1,
+        target_leverage=1.5,
+        base_budget_usd=100.0,
+        share_price_usd=250.00,
+    )
+    assert d1["ok"] is True
+    assert d1["executed"] is True
+    assert d1["action"] == "REBALANCE_ASK"
+    assert d1["ledger"]["current_contracts"] == -30.00
+    assert d1["ledger"]["current_leverage"] == 1.50
+    assert d1["ledger"]["total_fees_usd"] == 0.03
+    assert str(d1["trade"]["client_order_id"]).startswith("afp-perp-dry-")
+
+    # Day 2 (Tue of DDUUU): Consecutive aligned SHORT -1.5x even after price moves to $240/sh -> HOLD with $0 fee!
+    d2 = ledger.apply_paper_rebalance(
+        target_date="2026-12-15",
+        pattern_code="DDUUU",
+        category="BLOCK_INFLECTION",
+        target_sign=-1,
+        target_leverage=1.5,
+        base_budget_usd=100.0,
+        share_price_usd=240.00,
+    )
+    assert d2["ok"] is True
+    assert d2["executed"] is False
+    assert d2["action"] == "HOLD_ALIGNED"
+    assert d2["ledger"]["current_contracts"] == -30.00
+    assert d2["ledger"]["total_fees_usd"] == 0.03  # Zero fee on consecutive hold!
+    # Unrealized profit on -30 contracts * ($4.80 - $5.00) = +$6.00
+    assert d2["ledger"]["unrealized_pnl_usd"] == 6.00
+
+    # Day 3 (Wed of DDUUU): Flip from SHORT -30.00 to LONG +2.5x @ $240/sh ($4.80/ctr -> floor(250/4.80, 0.01) = +52.08 ctrs)
+    # Delta = +82.08 contracts (closes 30 short for +$6.00 gross realized profit, opens +52.08 long @ $4.80)
+    d3 = ledger.apply_paper_rebalance(
+        target_date="2026-12-16",
+        pattern_code="DDUUU",
+        category="BLOCK_INFLECTION",
+        target_sign=1,
+        target_leverage=2.5,
+        base_budget_usd=100.0,
+        share_price_usd=240.00,
+    )
+    assert d3["ok"] is True
+    assert d3["executed"] is True
+    assert d3["action"] == "REBALANCE_BID"
+    assert d3["ledger"]["current_contracts"] == 52.08
+    assert d3["ledger"]["gross_realized_pnl_usd"] == 6.00
+    assert d3["ledger"]["avg_entry_share_price"] == 240.00
+
+    # Close to FLAT (0.0x) @ $250.00/sh ($5.00/ctr -> +52.08 * $0.20 = +$10.416 gross -> total gross $16.42)
+    d4 = ledger.apply_paper_rebalance(
+        target_date="2026-12-21",
+        pattern_code="UDUDU",
+        category="ZIGZAG_SKIP",
+        target_sign=0,
+        target_leverage=0.0,
+        base_budget_usd=100.0,
+        share_price_usd=250.00,
+    )
+    assert d4["ok"] is True
+    assert d4["executed"] is True
+    assert d4["action"] == "REBALANCE_ASK"
+    assert d4["ledger"]["current_contracts"] == 0.0
+    assert d4["ledger"]["gross_realized_pnl_usd"] == 16.42
+    assert d4["ledger"]["realized_pnl_usd"] > 15.90
+
+
+def test_kxamznperp_margin_api_isolation_sentinel_sanitization_and_2026_12_28_udud_holiday_week(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Verify:
+      1) `build_v2_margin_perp_order_payload` enforces `KXAMZNPERP` + `afp-*` and blocks Gold, Silver,
+         BTC, other stock perps, and foreign prefixes (`gfp-*`, `sfp-*`, `bfp-*`).
+      2) `fetch_perp_market_snapshot` sanitizes Kalshi's empty-ask sentinel `922337203685477.5807` to `None`
+         and falls back cleanly to Parquet/Yahoo `P0` when Margin API is unreachable.
+      3) `fetch_perp_account_state` and `cancel_perp_order` strictly isolate `KXAMZNPERP` + `afp-*`.
+      4) End-to-end `/api/perp/playbook`, `/api/perp/config`, `/api/perp/rebalance`, `/api/perp/paper-reset`:
+         - Week `2026-12-28 .. 2027-01-01` skips full holiday Friday `2027-01-01` (New Year's Day),
+           evaluates 4-day `UDUD` as `ZIGZAG_SKIP` (`0.0x` on all 4 days), and keeps `amzn.parquet`,
+           `priority_chains.json`, and `autopilot` startup defaults (`enabled=False`, `DRY_RUN`) untouched!
+    """
+    from backend.kalshi_client import build_v2_margin_perp_order_payload
+
+    # 1. Payload builder & strict cross-asset / prefix isolation
+    valid_payload = build_v2_margin_perp_order_payload(
+        ticker="KXAMZNPERP",
+        side="bid",
+        count=12.345,
+        price=5.48543,
+        post_only=True,
+    )
+    assert valid_payload["ticker"] == "KXAMZNPERP"
+    assert valid_payload["side"] == "bid"
+    assert valid_payload["count"] == "12.34"
+    assert valid_payload["price"] == "5.4854"
+    assert valid_payload["post_only"] is True
+    assert valid_payload["time_in_force"] == "good_till_canceled"
+    assert valid_payload["self_trade_prevention_type"] == "taker_at_cross"
+    assert str(valid_payload["client_order_id"]).startswith("afp-")
+
+    for bad_tkr in ("KXGOLDD", "KXSILVERD", "KXBTCD", "KXBTCPERP", "KXAAPLPERP", "KXAMZND", ""):
+        with pytest.raises(ValueError):
+            build_v2_margin_perp_order_payload(ticker=bad_tkr, side="bid", count=10.0, price=5.40)
+
+    for bad_cid in ("gfp-perp-1", "sfp-perp-2", "bfp-perp-3"):
+        with pytest.raises(ValueError):
+            build_v2_margin_perp_order_payload(
+                ticker="KXAMZNPERP",
+                side="ask",
+                count=10.0,
+                price=5.40,
+                client_order_id=bad_cid,
+            )
+
+    # 2. App + Dataset with week 2026-12-28 .. 2027-01-01 (Friday 2027-01-01 New Year's Day PENDING)
+    app = create_app(data_dir=tmp_path / "amzn_perp_api_e2e")
+    mgr: KalshiTradingManager = app.state.kalshi_manager
+
+    # Mock live Kalshi Margin API response including real INT64_MAX*1e-4 empty-ask sentinel
+    monkeypatch.setattr(
+        mgr,
+        "_cached_public_get",
+        lambda cache_key, endpoint_path, params=None, force_refresh=False: (
+            {
+                "market": {
+                    "ticker": "KXAMZNPERP",
+                    "market_id": 8801,
+                    "status": "active",
+                    "contract_size": "0.020000",
+                    "underlying_multiplier": "1.000000",
+                    "minimum_quantity": "0.01",
+                    "tick_size": "0.0001",
+                    "fractional_trading_enabled": True,
+                    "leverage_estimate": 4.9628,
+                    "price": "5.4854",
+                    "bid": "5.4840",
+                    "bid_size_fp": "120.00",
+                    "ask": "922337203685477.5807",
+                    "ask_size_fp": "0.00",
+                    "schedule": {"is_open": False, "is_pre_open": False},
+                }
+            }
+            if endpoint_path == "/margin/markets/KXAMZNPERP"
+            else {"orderbook": {"bids": [["5.4840", "120.00"]], "asks": []}}
+        ),
+    )
+
+    # Also verify shared-account isolation on fetch_perp_account_state & cancel_perp_order
+    monkeypatch.setattr(
+        mgr,
+        "_resolve_credentials_and_settings",
+        lambda: {
+            "has_credentials": True,
+            "api_key_id": "mock-key",
+            "private_key_pem": "MOCK",
+            "key_type": "RSA-PSS",
+            "cred_source": "env",
+            "key_error": None,
+            "env": "prod",
+            "paper_bankroll_usd": 1000.0,
+            "max_order_usd": 100.0,
+            "max_daily_exposure_usd": 301.0,
+        },
+    )
+
+    def _mock_margin_req(method: str, endpoint_path: str = "", **kwargs: Any) -> Dict[str, Any]:
+        if method == "DELETE":
+            raise AssertionError(f"Foreign perp order must NEVER be deleted: {endpoint_path}")
+        if endpoint_path == "/margin/balance":
+            return {
+                "settled_funds": "500.00",
+                "subaccount_balances": [{"subaccount": 0, "account_equity": "512.40", "available_balance": "420.00"}],
+            }
+        if endpoint_path == "/margin/positions":
+            return {
+                "positions": [
+                    {"market_ticker": "KXBTCPERP", "position": "99.00", "entry_price": "95.0000", "unrealized_pnl": "50.00"},
+                    {"market_ticker": "KXAMZNPERP", "position": "25.00", "entry_price": "5.4000", "unrealized_pnl": "2.14"},
+                ]
+            }
+        if endpoint_path == "/margin/orders":
+            return {
+                "orders": [
+                    {"order_id": "ord-foreign-btc", "client_order_id": "bfp-perp-1", "ticker": "KXBTCPERP", "side": "bid", "price": "94.0000", "remaining_count": "10.00"},
+                    {"order_id": "ord-foreign-sfp", "client_order_id": "sfp-perp-2", "ticker": "KXAMZNPERP", "side": "bid", "price": "5.4100", "remaining_count": "10.00"},
+                    {"order_id": "ord-amzn-afp", "client_order_id": "afp-perp-ok", "ticker": "KXAMZNPERP", "side": "bid", "price": "5.4500", "remaining_count": "15.00"},
+                ]
+            }
+        if endpoint_path == "/margin/orders/ord-foreign-btc":
+            return {"order": {"order_id": "ord-foreign-btc", "ticker": "KXBTCPERP", "client_order_id": "bfp-perp-1"}}
+        if endpoint_path == "/margin/orders/ord-foreign-sfp":
+            return {"order": {"order_id": "ord-foreign-sfp", "ticker": "KXAMZNPERP", "client_order_id": "sfp-perp-2"}}
+        return {}
+
+    monkeypatch.setattr(mgr, "_request_kalshi", _mock_margin_req)
+
+    acct_state = mgr.fetch_perp_account_state()
+    assert acct_state["margin_enabled"] is True
+    assert acct_state["current_contracts"] == 25.00  # Ignored KXBTCPERP 99.00!
+    assert [o["order_id"] for o in acct_state["resting_orders"]] == ["ord-amzn-afp"]
+
+    with pytest.raises(ValueError):
+        mgr.cancel_perp_order("ord-foreign-btc")
+    with pytest.raises(ValueError):
+        mgr.cancel_perp_order("ord-foreign-sfp")
+
+    # Build dataset ending with pending week 2026-12-28 .. 2027-01-01 where Mon..Thu evaluate to UDUD
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "AMZN_PERP_TEST"
+    ws.append([c.name for c in COLUMNS_94])
+
+    cur_d = datetime.date(2026, 10, 5)
+    cur_px = 260.00
+    r_num = 1
+    while cur_d <= datetime.date(2026, 12, 24):
+        if cur_d.weekday() >= 5:
+            cur_d += datetime.timedelta(days=1)
+            continue
+        wd = cur_d.weekday()
+        # Make Mon & Wed strongly UP, Tue & Thu strongly DOWN so upcoming Mon..Thu 2026-12-28..31 predicts UDUD!
+        is_up_day = wd in (0, 2, 4)
+        delta = 1.80 if is_up_day else -1.60
+        row = [""] * 94
+        row[0] = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY"][wd]
+        row[1] = cur_d.isoformat()
+        row[2] = f"{delta:.2f}"
+        row[4], row[5], row[6], row[7] = "2", "1", "2", "1"
+        row[9], row[10], row[11], row[12] = "3 FIRE", "4 AIR", "3 WATER", "2 EARTH"
+        row[14], row[15], row[16], row[17] = "4 FIRE", "3 AIR", "2 WATER", "5 EARTH"
+        row[18] = "0100" if is_up_day else "1010"
+        row[19] = str(r_num)
+        row[20] = cur_d.isoformat()
+        row[21] = ["Mon", "Tue", "Wed", "Thu", "Fri"][wd]
+        row[22] = "YES"
+        row[23] = "Jupiter" if is_up_day else "Saturn"
+        row[24] = "Sun"
+        row[25] = "FIRE"
+        row[26] = "POS"
+        row[27] = "1"
+        for idx in range(28, 87):
+            row[idx] = "3" if COLUMNS_94[idx].has_numeric else "REGIME_A"
+        op = round(cur_px, 2)
+        cl = round(op + delta, 2)
+        pct = round((delta / op) * 100.0, 3)
+        act = "UP" if delta >= 0 else "DOWN"
+        row[87] = "92.0"
+        row[88], row[89], row[90], row[91], row[92], row[93] = (
+            f"{op:.2f}",
+            f"{cl:.2f}",
+            f"{delta:.2f}",
+            f"{pct:.3f}",
+            act,
+            act,
+        )
+        ws.append(row)
+        cur_px = cl
+        r_num += 1
+        cur_d += datetime.timedelta(days=1)
+
+    # Append PENDING week 2026-12-28 (Mon) .. 2027-01-01 (Fri New Year's Day holiday)
+    for off, (d_full, d_short, is_up_pat) in enumerate(
+        [
+            ("MONDAY", "Mon", True),      # 2026-12-28 -> U
+            ("TUESDAY", "Tue", False),    # 2026-12-29 -> D
+            ("WEDNESDAY", "Wed", True),   # 2026-12-30 -> U
+            ("THURSDAY", "Thu", False),   # 2026-12-31 -> D
+            ("FRIDAY", "Fri", True),      # 2027-01-01 -> Full US Holiday (must be skipped!)
+        ]
+    ):
+        dt_p = (datetime.date(2026, 12, 28) + datetime.timedelta(days=off)).isoformat()
+        row = [""] * 94
+        row[0] = d_full
+        row[1] = dt_p
+        row[4], row[5], row[6], row[7] = "2", "1", "2", "1"
+        row[9], row[10], row[11], row[12] = "3 FIRE", "4 AIR", "3 WATER", "2 EARTH"
+        row[14], row[15], row[16], row[17] = "4 FIRE", "3 AIR", "2 WATER", "5 EARTH"
+        row[18] = "0100" if is_up_pat else "1010"
+        row[19] = str(r_num)
+        row[20] = dt_p
+        row[21] = d_short
+        row[22] = "YES"
+        row[23] = "Jupiter" if is_up_pat else "Saturn"
+        row[24] = "Sun"
+        row[25] = "FIRE"
+        row[26] = "POS"
+        row[27] = "1"
+        for idx in range(28, 87):
+            row[idx] = "3" if COLUMNS_94[idx].has_numeric else "REGIME_A"
+        row[92], row[93] = "PENDING", "PENDING"
+        ws.append(row)
+        r_num += 1
+
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    with TestClient(app) as client:
+        # Safe startup defaults still strictly enabled=False and DRY_RUN
+        ap_init = client.get("/api/autopilot/status").json()["config"]
+        assert ap_init["enabled"] is False
+        assert ap_init["execution_mode"] == "DRY_RUN"
+        assert ap_init["perp_block_mode"] == "TWO_WAY_FLIP"
+        assert ap_init["perp_base_budget_usd"] == 100.0
+
+        r_up = client.post(
+            "/api/datasets/amzn/upload",
+            files={
+                "file": (
+                    "amzn_perp_2026_12_28.xlsx",
+                    buf.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert r_up.status_code == 200
+
+        # Query week 2026-12-28: Friday 2027-01-01 skipped, 4D pattern UDUD -> ZIGZAG_SKIP 0.0x!
+        r_pb = client.get("/api/perp/playbook?target_date=2026-12-28")
+        assert r_pb.status_code == 200
+        pb_json = r_pb.json()
+        assert pb_json["ok"] is True
+        assert pb_json["ticker"] == "KXAMZNPERP"
+        assert pb_json["holiday_skipped_dates"] == ["2027-01-01"]
+        assert pb_json["playbook"]["trading_days_count"] == 4
+        assert pb_json["playbook"]["pattern_code"] == "UDUD"
+        assert pb_json["playbook"]["category"] == "ZIGZAG_SKIP"
+        assert pb_json["playbook"]["command"] == "NO_TRADE"
+        assert [d["target_leverage"] for d in pb_json["playbook"]["days"]] == [0.0, 0.0, 0.0, 0.0]
+        # Sentinel ask 922337203685477.5807 sanitized to None while mark $5.4854 -> $274.27/share!
+        assert pb_json["quote"]["best_ask_contract"] is None
+        assert pb_json["quote"]["best_bid_contract"] == 5.4840
+        assert pb_json["quote"]["share_price_usd"] == 274.27
+
+        # Rebalance on ZIGZAG_SKIP UDUD week in DRY_RUN places zero orders (0.00 contracts)
+        r_reb_skip = client.post(
+            "/api/perp/rebalance",
+            json={"target_date": "2026-12-28", "mode": "DRY_RUN"},
+        )
+        assert r_reb_skip.status_code == 200
+        assert r_reb_skip.json()["executed"] is False
+        assert r_reb_skip.json()["snapshot"]["paper_ledger"]["current_contracts"] == 0.0
+
+        # LIVE rebalance without confirm_live=True is blocked with HTTP 401
+        r_live_unconfirmed = client.post(
+            "/api/perp/rebalance",
+            json={"target_date": "2026-12-28", "mode": "LIVE", "confirm_live": False},
+        )
+        assert r_live_unconfirmed.status_code == 401
+
+        # Update config mode & budget via /api/perp/config and reset paper ledger via /api/perp/paper-reset
+        r_cfg = client.post(
+            "/api/perp/config",
+            json={"perp_block_mode": "ONE_WAY_WAIT", "perp_base_budget_usd": 150.0},
+        )
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()["config"]["perp_block_mode"] == "ONE_WAY_WAIT"
+        assert r_cfg.json()["config"]["perp_base_budget_usd"] == 150.0
+        assert r_cfg.json()["config"]["enabled"] is False
+
+        r_rst = client.post("/api/perp/paper-reset", json={"base_budget_usd": 150.0})
+        assert r_rst.status_code == 200
+        assert r_rst.json()["snapshot"]["paper_ledger"]["current_contracts"] == 0.0
+
+        # Fallback test when Kalshi Perps API raises network error -> falls back cleanly to Parquet P0!
+        def _raise_offline(*_a: Any, **_kw: Any) -> Dict[str, Any]:
+            raise RuntimeError("kalshi_margin_offline")
+
+        monkeypatch.setattr(mgr, "_cached_public_get", _raise_offline)
+        r_fb = client.get("/api/perp/playbook?target_date=2026-12-28&force_refresh=true")
+        assert r_fb.status_code == 200
+        fb_json = r_fb.json()
+        assert fb_json["quote"]["api_reachable"] is False
+        assert fb_json["quote"]["share_price_usd"] > 200.0
+        assert fb_json["quote"]["price_source"] in ("EXCEL_PARQUET_P0", "YAHOO_SYNC_CLOSE")
+
+

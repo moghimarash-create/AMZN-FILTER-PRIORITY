@@ -1,6 +1,7 @@
 import {
   AutoFilterFacetResponse,
   AutoPilotConfig,
+  AutoPilotExecutionMode,
   AutoPilotStatusResponse,
   AutoRunResponse,
   ChainStep,
@@ -21,6 +22,10 @@ import {
   ManualDayResponse,
   ManualFilterInput,
   OptimizerResponse,
+  PerpBlockMode,
+  PerpPlaybookSnapshot,
+  PerpPlaybookSnapshotResponse,
+  PerpRebalanceResponse,
   PriceSyncResponse,
   PriceSyncStatus,
   PriorityChain,
@@ -611,6 +616,74 @@ export const api = {
     return requestJson('/api/prices/sync', {
       method: 'POST',
       body: JSON.stringify(profile_id ? { profile_id } : {}),
+    });
+  },
+
+  // ---- KXAMZNPERP 32-Pattern Fixed Weekly Playbook & Simple Delta Rebalance API ----
+  getPerpPlaybook(params?: {
+    profile_id?: string;
+    target_date?: string;
+    block_mode?: PerpBlockMode;
+    base_budget_usd?: number;
+    force_refresh?: boolean;
+  }): Promise<PerpPlaybookSnapshotResponse> {
+    const qs = new URLSearchParams();
+    if (params?.profile_id) qs.set('profile_id', params.profile_id);
+    if (params?.target_date) qs.set('target_date', params.target_date);
+    if (params?.block_mode) qs.set('block_mode', params.block_mode);
+    if (params?.base_budget_usd !== undefined) qs.set('base_budget_usd', String(params.base_budget_usd));
+    if (params?.force_refresh) qs.set('force_refresh', 'true');
+    const qStr = qs.toString();
+    return requestJson(`/api/perp/playbook${qStr ? `?${qStr}` : ''}`);
+  },
+
+  savePerpConfig(payload: {
+    profile_id?: string;
+    target_date?: string;
+    perp_enabled?: boolean;
+    perp_block_mode?: PerpBlockMode;
+    perp_base_budget_usd?: number;
+    execution_mode?: AutoPilotExecutionMode;
+  }): Promise<{
+    ok: boolean;
+    config: AutoPilotConfig;
+    snapshot: PerpPlaybookSnapshot;
+    message: string;
+  }> {
+    return requestJson('/api/perp/config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  executePerpRebalance(payload: {
+    profile_id?: string;
+    target_date?: string;
+    mode?: AutoPilotExecutionMode;
+    confirm_live?: boolean;
+    block_mode?: PerpBlockMode;
+    base_budget_usd?: number;
+    preserve_aligned_hold?: boolean;
+    custom_share_price?: number | null;
+  }): Promise<PerpRebalanceResponse> {
+    return requestJson('/api/perp/rebalance', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  resetPerpPaperLedger(payload?: {
+    profile_id?: string;
+    target_date?: string;
+    base_budget_usd?: number;
+  }): Promise<{
+    ok: boolean;
+    message_fa: string;
+    snapshot: PerpPlaybookSnapshot;
+  }> {
+    return requestJson('/api/perp/paper-reset', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
     });
   },
 };

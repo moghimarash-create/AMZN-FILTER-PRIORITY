@@ -674,6 +674,35 @@ class AutoPilotConfigRequest(BaseModel):
     tranche1_weight: Optional[float] = None
     anti_chase_max_atr: Optional[float] = None
     gift_boost_atr: Optional[float] = None
+    perp_enabled: Optional[bool] = None
+    perp_block_mode: Optional[str] = None
+    perp_base_budget_usd: Optional[float] = None
+
+
+class PerpConfigUpdateRequest(BaseModel):
+    profile_id: Optional[str] = None
+    target_date: Optional[str] = None
+    perp_enabled: Optional[bool] = None
+    perp_block_mode: Optional[str] = None
+    perp_base_budget_usd: Optional[float] = None
+    execution_mode: Optional[str] = None
+
+
+class PerpRebalanceRequest(BaseModel):
+    profile_id: Optional[str] = None
+    target_date: Optional[str] = None
+    mode: Optional[str] = None  # 'DRY_RUN' | 'LIVE'
+    confirm_live: bool = False
+    block_mode: Optional[str] = None
+    base_budget_usd: Optional[float] = None
+    preserve_aligned_hold: bool = True
+    custom_share_price: Optional[float] = None
+
+
+class PerpPaperResetRequest(BaseModel):
+    profile_id: Optional[str] = None
+    target_date: Optional[str] = None
+    base_budget_usd: Optional[float] = None
 
 
 class AutoPilotRunNowRequest(BaseModel):
@@ -2134,6 +2163,90 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=401, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
+        return {"ok": True, **res}
+
+    # ---- Kalshi KXAMZNPERP 32-Pattern Fixed Weekly Playbook & Simple Delta Rebalance Endpoints ----
+    @app.get("/api/perp/playbook")
+    def api_perp_playbook(
+        profile_id: Optional[str] = Query(default=None),
+        target_date: Optional[str] = Query(default=None),
+        block_mode: Optional[str] = Query(default=None),
+        base_budget_usd: Optional[float] = Query(default=None),
+        force_refresh: bool = Query(default=False),
+    ) -> Dict[str, Any]:
+        try:
+            snap = autopilot.build_weekly_perp_playbook_snapshot(
+                profile_id=profile_id,
+                target_date=target_date,
+                block_mode=block_mode,
+                base_budget_usd=base_budget_usd,
+                force_refresh_quote=force_refresh,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, **snap}
+
+    @app.post("/api/perp/config")
+    def api_perp_save_config(payload: PerpConfigUpdateRequest) -> Dict[str, Any]:
+        updates: Dict[str, Any] = {}
+        for k in ("perp_enabled", "perp_block_mode", "perp_base_budget_usd", "execution_mode"):
+            val = getattr(payload, k, None)
+            if val is not None:
+                updates[k] = val
+        try:
+            saved_cfg = autopilot.save_config(updates) if updates else autopilot.get_config()
+            snap = autopilot.build_weekly_perp_playbook_snapshot(
+                profile_id=payload.profile_id,
+                target_date=payload.target_date,
+                block_mode=saved_cfg.get("perp_block_mode"),
+                base_budget_usd=saved_cfg.get("perp_base_budget_usd"),
+                force_refresh_quote=False,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "ok": True,
+            "config": saved_cfg,
+            "snapshot": snap,
+            "message": "تنظیمات پلی‌بوک هفتگی KXAMZNPERP با موفقیت ذخیره شد.",
+        }
+
+    @app.post("/api/perp/rebalance")
+    def api_perp_rebalance(payload: PerpRebalanceRequest) -> Dict[str, Any]:
+        try:
+            res = autopilot.execute_perp_delta_rebalance(
+                profile_id=payload.profile_id,
+                target_date=payload.target_date,
+                mode=payload.mode,
+                confirm_live=payload.confirm_live,
+                block_mode=payload.block_mode,
+                base_budget_usd=payload.base_budget_usd,
+                preserve_aligned_hold=payload.preserve_aligned_hold,
+                custom_share_price=payload.custom_share_price,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        return {"ok": bool(res.get("ok", True)), **res}
+
+    @app.post("/api/perp/paper-reset")
+    def api_perp_paper_reset(
+        payload: Optional[PerpPaperResetRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        req_obj = payload or PerpPaperResetRequest()
+        try:
+            res = autopilot.reset_paper_perp_ledger(
+                profile_id=req_obj.profile_id,
+                target_date=req_obj.target_date,
+                base_budget_usd=req_obj.base_budget_usd,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         return {"ok": True, **res}
 
     # ---- Autonomous Background AutoPilot & Daily Position Reports Endpoints ----

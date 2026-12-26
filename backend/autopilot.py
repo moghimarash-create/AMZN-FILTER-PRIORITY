@@ -30,6 +30,10 @@ from .asset_config import (
     DEFAULT_ATR_14D_USD,
     MAX_ATR_14D_USD,
     MIN_ATR_14D_USD,
+    PERP_DEFAULT_CONTRACT_SIZE,
+    PERP_DEFAULT_MIN_QTY,
+    PERP_MARKET_TICKER,
+    PERP_MAX_SAFE_LEVERAGE,
     PRICE_DECIMALS,
     WEEKLY_SERIES_TICKER,
     assert_silver_ticker_isolation,
@@ -59,6 +63,16 @@ from .kalshi_client import (
     evaluate_strike_on_twins,
     extract_ny_settlement_date_and_time,
 )
+from .perp_playbook import (
+    BLOCK_MODE_TWO_WAY_FLIP,
+    PLAYBOOK_STRATEGY_ID,
+    VALID_BLOCK_MODES,
+    PaperPerpLedger,
+    classify_weekly_pattern,
+    compute_perp_delta_rebalance,
+    normalize_block_mode,
+)
+from .price_updater import is_us_cme_holiday_candidate
 from .smart_narrowing import SmartNarrowingEngine
 from .storage import StorageManager
 
@@ -150,6 +164,9 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "gift_boost_atr": 0.25,
     "phase2_anchor_migrated": True,
     "dual_pullback_v1_migrated": True,
+    "perp_enabled": True,
+    "perp_block_mode": BLOCK_MODE_TWO_WAY_FLIP,
+    "perp_base_budget_usd": 100.0,
 }
 
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -285,6 +302,7 @@ class AutoPilotScheduler:
         self.config_file = self.data_dir / "autopilot_config.json"
         self.reports_file = self.data_dir / "daily_position_reports.json"
         self.anchors_file = self.data_dir / "daily_anchors.json"
+        self.perp_ledger = PaperPerpLedger(self.data_dir)
 
         self._file_lock = threading.RLock()
         self._cycle_thread_lock = threading.RLock()
@@ -547,6 +565,33 @@ class AutoPilotScheduler:
         if math.isnan(gift_atr) or math.isinf(gift_atr) or not (0.05 <= gift_atr <= 3.0):
             raise ValueError("آستانه جهش هدیه (gift_boost_atr) باید بین ۰.۰۵ تا ۳.۰۰ ATR باشد.")
 
+        raw_perp_mode = candidate.get("perp_block_mode")
+        if raw_perp_mode is not None and str(raw_perp_mode).strip() != "":
+            clean_pm = str(raw_perp_mode).strip().upper()
+            if clean_pm not in VALID_BLOCK_MODES:
+                raise ValueError(
+                    "مد بلوکی پلی‌بوک پرپ (perp_block_mode) باید 'TWO_WAY_FLIP' یا 'ONE_WAY_WAIT' باشد."
+                )
+            perp_block_mode = clean_pm
+        else:
+            perp_block_mode = BLOCK_MODE_TWO_WAY_FLIP
+
+        try:
+            perp_base_budget = float(
+                candidate.get("perp_base_budget_usd")
+                if candidate.get("perp_base_budget_usd") is not None
+                else 100.0
+            )
+        except (TypeError, ValueError):
+            raise ValueError("بودجه پایه مارجین پرپ (KXAMZNPERP) باید عدد معتبر باشد.")
+        if (
+            math.isnan(perp_base_budget)
+            or math.isinf(perp_base_budget)
+            or perp_base_budget < 1.0
+            or perp_base_budget > 100000.0
+        ):
+            raise ValueError("بودجه پایه مارجین پرپ (KXAMZNPERP) باید بین ۱ تا ۱۰۰,۰۰۰ دلار باشد.")
+
         daily_cid = str(candidate.get("daily_chain_id") or "ens_ref3_aligned").strip() or "ens_ref3_aligned"
         weekly_cid = (
             str(candidate.get("weekly_chain_id") or "weekly_ens_ref3_aligned").strip()
@@ -587,6 +632,9 @@ class AutoPilotScheduler:
             "gift_boost_atr": round(gift_atr, 4),
             "phase2_anchor_migrated": bool(candidate.get("phase2_anchor_migrated", True)),
             "dual_pullback_v1_migrated": bool(candidate.get("dual_pullback_v1_migrated", True)),
+            "perp_enabled": bool(candidate.get("perp_enabled", True)),
+            "perp_block_mode": perp_block_mode,
+            "perp_base_budget_usd": round(perp_base_budget, 2),
         }
 
     def save_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -2455,6 +2503,28 @@ class AutoPilotScheduler:
                     err_msg = f"خطا در بررسی افق {tf.upper()}: {exc}"
                     timeframe_outcomes[tf] = {"action": "ERROR", "message": err_msg}
                     self._push_event("ERROR", err_msg, now_utc=dt_now, timeframe=tf)
+
+            if bool(cfg.get("enabled")) and bool(cfg.get("perp_enabled", True)) and (ignore_time_window or clock_in_window):
+                try:
+                    perp_mode = str(cfg.get("execution_mode") or "DRY_RUN").strip().upper()
+                    perp_res = self.execute_perp_delta_rebalance(
+                        profile_id=prof["id"],
+                        target_date=today_et_date,
+                        mode=perp_mode,
+                        confirm_live=(perp_mode == "LIVE"),
+                    )
+                    timeframe_outcomes["perp"] = {
+                        "action": perp_res.get("action"),
+                        "executed": perp_res.get("executed"),
+                        "pattern_code": ((perp_res.get("playbook") or {}).get("pattern_code")),
+                        "category": ((perp_res.get("playbook") or {}).get("category")),
+                        "message": perp_res.get("message_fa"),
+                    }
+                    any_entry_evaluated = True
+                except Exception as exc:
+                    perp_err = f"خطا در تطبیق پوزیشن KXAMZNPERP: {exc}"
+                    timeframe_outcomes["perp"] = {"action": "ERROR", "message": perp_err}
+                    self._push_event("ERROR", perp_err, now_utc=dt_now, timeframe="perp", event_ticker=PERP_MARKET_TICKER)
 
             summary: Dict[str, Any] = {
                 "timestamp_utc": now_iso,
@@ -5076,3 +5146,584 @@ class AutoPilotScheduler:
         buf = io.BytesIO()
         wb.save(buf)
         return buf.getvalue()
+
+    # ---- KXAMZNPERP 32-Pattern Fixed Weekly Playbook & Simple Delta Rebalance ----
+    @staticmethod
+    def _monday_of_iso_date(iso_date: str) -> datetime.date:
+        dt = datetime.date.fromisoformat(iso_date)
+        return dt - datetime.timedelta(days=dt.weekday())
+
+    def _resolve_fallback_amzn_share_price(
+        self,
+        profile_id: str,
+        pq_path: Optional[Path],
+        candidate_p0: float = 0.0,
+    ) -> Tuple[float, str]:
+        if self.price_updater is not None:
+            try:
+                ps = self.price_updater.get_status()
+                last_cl = float(ps.get("last_settled_close") or 0.0)
+                if math.isfinite(last_cl) and last_cl > 0.0:
+                    return round(last_cl, PRICE_DECIMALS), "YAHOO_SYNC_CLOSE"
+            except Exception:
+                pass
+        if pq_path is not None and pq_path.exists():
+            try:
+                idx_d = self.smart_engine._get_indexed(profile_id, pq_path, timeframe="daily")
+                for cl_v in reversed(idx_d.settled_closes):
+                    if cl_v is not None and math.isfinite(float(cl_v)) and float(cl_v) > 0.0:
+                        return round(float(cl_v), PRICE_DECIMALS), "EXCEL_PARQUET_P0"
+            except Exception:
+                pass
+        if math.isfinite(candidate_p0) and candidate_p0 > 0.0:
+            return round(float(candidate_p0), PRICE_DECIMALS), "EXCEL_PARQUET_P0"
+        return 0.0, "UNAVAILABLE"
+
+    def build_weekly_perp_playbook_snapshot(
+        self,
+        *,
+        profile_id: Optional[str] = None,
+        target_date: Optional[str] = None,
+        block_mode: Optional[str] = None,
+        base_budget_usd: Optional[float] = None,
+        force_refresh_quote: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Evaluate the active week's Monday..Friday daily `ens_ref3_aligned` signals (and `weekly_ens_ref3_aligned`
+        tie-breaker), classify into the deterministic 32-Pattern Fixed Weekly Playbook (zero stop-loss, hard
+        leverage ceiling `<= 2.5x`), fetch live `KXAMZNPERP` Margin quote with graceful fallback, and compute
+        the Simple Delta Rebalance preview.
+        """
+        cfg = self.get_config()
+        eff_mode = normalize_block_mode(block_mode or cfg.get("perp_block_mode"))
+        raw_bud = base_budget_usd if base_budget_usd is not None else cfg.get("perp_base_budget_usd", 100.0)
+        try:
+            eff_budget = round(max(1.0, float(raw_bud)), 2)
+        except (TypeError, ValueError):
+            eff_budget = 100.0
+        exec_mode = str(cfg.get("execution_mode") or "DRY_RUN").strip().upper()
+
+        prof = self.storage.get_profile(profile_id)
+        pq_path = self.storage.parquet_path(prof["id"])
+
+        if not pq_path.exists():
+            quote_empty = self.kalshi_manager.fetch_perp_market_snapshot(force_refresh=force_refresh_quote)
+            sh_empty = float(quote_empty.get("share_price_usd") or 0.0)
+            c_size_empty = float(quote_empty.get("contract_size") or PERP_DEFAULT_CONTRACT_SIZE)
+            paper_empty = self.perp_ledger.snapshot_with_mark(
+                share_price_usd=sh_empty,
+                base_budget_usd=eff_budget,
+                contract_size=c_size_empty,
+            )
+            pb_empty = classify_weekly_pattern([], block_mode=eff_mode)
+            return {
+                "has_dataset": False,
+                "strategy_id": PLAYBOOK_STRATEGY_ID,
+                "ticker": PERP_MARKET_TICKER,
+                "profile_id": prof["id"],
+                "execution_mode": exec_mode,
+                "autopilot_enabled": bool(cfg.get("enabled", False)),
+                "perp_enabled": bool(cfg.get("perp_enabled", True)),
+                "block_mode": eff_mode,
+                "base_budget_usd": eff_budget,
+                "week_monday": None,
+                "week_friday": None,
+                "weekly_row_date": None,
+                "holiday_skipped_dates": [],
+                "available_weeks": [],
+                "playbook": pb_empty,
+                "quote": quote_empty,
+                "paper_ledger": paper_empty,
+                "live_account": self.kalshi_manager.fetch_perp_account_state(),
+                "delta_preview": compute_perp_delta_rebalance(
+                    target_sign=0,
+                    base_budget_usd=eff_budget,
+                    target_leverage=0.0,
+                    share_price_usd=sh_empty,
+                    current_contracts=float(paper_empty.get("current_contracts") or 0.0),
+                    contract_size=c_size_empty,
+                    contract_step=float(quote_empty.get("minimum_quantity") or PERP_DEFAULT_MIN_QTY),
+                ),
+            }
+
+        audit = self.engine.get_dataset_audit(prof["id"], pq_path)
+        all_daily: List[Dict[str, Any]] = list(audit.get("dates") or [])
+        if not all_daily:
+            quote_empty = self.kalshi_manager.fetch_perp_market_snapshot(force_refresh=force_refresh_quote)
+            pb_empty = classify_weekly_pattern([], block_mode=eff_mode)
+            paper_empty = self.perp_ledger.snapshot_with_mark(
+                share_price_usd=float(quote_empty.get("share_price_usd") or 0.0),
+                base_budget_usd=eff_budget,
+            )
+            return {
+                "has_dataset": False,
+                "strategy_id": PLAYBOOK_STRATEGY_ID,
+                "ticker": PERP_MARKET_TICKER,
+                "profile_id": prof["id"],
+                "execution_mode": exec_mode,
+                "autopilot_enabled": bool(cfg.get("enabled", False)),
+                "perp_enabled": bool(cfg.get("perp_enabled", True)),
+                "block_mode": eff_mode,
+                "base_budget_usd": eff_budget,
+                "week_monday": None,
+                "week_friday": None,
+                "weekly_row_date": None,
+                "holiday_skipped_dates": [],
+                "available_weeks": [],
+                "playbook": pb_empty,
+                "quote": quote_empty,
+                "paper_ledger": paper_empty,
+                "live_account": self.kalshi_manager.fetch_perp_account_state(),
+                "delta_preview": compute_perp_delta_rebalance(
+                    target_sign=0,
+                    base_budget_usd=eff_budget,
+                    target_leverage=0.0,
+                    share_price_usd=float(quote_empty.get("share_price_usd") or 0.0),
+                    current_contracts=0.0,
+                ),
+            }
+
+        raw_req_date = str(target_date or "").strip()
+        anchor_date = ""
+        if raw_req_date:
+            try:
+                datetime.date.fromisoformat(raw_req_date)
+                anchor_date = raw_req_date
+            except ValueError:
+                anchor_date = ""
+        if not anchor_date:
+            anchor_date = str(
+                audit.get("first_pending_date")
+                or audit.get("last_settled_date")
+                or all_daily[-1]["date"]
+            )
+
+        target_monday = self._monday_of_iso_date(anchor_date)
+        week_candidates = [
+            r
+            for r in all_daily
+            if self._monday_of_iso_date(str(r["date"])) == target_monday
+            and datetime.date.fromisoformat(str(r["date"])).weekday() < 5
+        ]
+        if not week_candidates:
+            idx_d = self.smart_engine._get_indexed(prof["id"], pq_path, timeframe="daily")
+            nearest_d = idx_d.resolve_nearest_date(anchor_date)
+            anchor_date = nearest_d
+            target_monday = self._monday_of_iso_date(nearest_d)
+            week_candidates = [
+                r
+                for r in all_daily
+                if self._monday_of_iso_date(str(r["date"])) == target_monday
+                and datetime.date.fromisoformat(str(r["date"])).weekday() < 5
+            ]
+
+        week_candidates.sort(key=lambda x: str(x["date"]))
+        holiday_skipped_dates: List[str] = []
+        week_trading_rows: List[Dict[str, Any]] = []
+        for r in week_candidates:
+            d_str = str(r["date"])
+            dt_obj = datetime.date.fromisoformat(d_str)
+            act_norm = str(r.get("actual_dir") or "").strip().upper()
+            if act_norm == "PENDING" and is_us_cme_holiday_candidate(dt_obj):
+                holiday_skipped_dates.append(d_str)
+                continue
+            week_trading_rows.append(r)
+
+        if not week_trading_rows and week_candidates:
+            week_trading_rows = list(week_candidates)
+            holiday_skipped_dates = []
+
+        daily_chains_state = self.storage.load_chains_state(timeframe="daily")
+        weekly_chains_state = self.storage.load_chains_state(timeframe="weekly")
+
+        day_signals: List[Dict[str, Any]] = []
+        candidate_p0 = 0.0
+        for r in week_trading_rows:
+            d_str = str(r["date"])
+            d_res = self.smart_engine.run_auto_for_target(
+                profile_id=prof["id"],
+                parquet_path=pq_path,
+                conn=None,
+                tbl="",
+                target_date=d_str,
+                chain_steps=[],
+                min_samples=5,
+                include_today=False,
+                timeframe="daily",
+                reference_chains=daily_chains_state["chains"],
+                ensemble_id="ens_ref3_aligned",
+            )
+            ens_meta = d_res.get("ensemble") or {}
+            kt = d_res.get("kalshi_targets") or {}
+            p0_v = float(kt.get("base_price") or 0.0)
+            if p0_v > 0.0:
+                candidate_p0 = p0_v
+            day_signals.append(
+                {
+                    "date": d_str,
+                    "weekday": str(r.get("weekday") or "").strip().upper()[:3],
+                    "predicted_dir": d_res.get("predicted_dir") or "UP",
+                    "agree_count": int(ens_meta.get("agree_count") or 3),
+                    "total_members": int(ens_meta.get("total_members") or 3),
+                    "win_rate_pct": float(d_res.get("win_rate_pct") or 50.0),
+                    "actual_dir": d_res.get("actual_dir") or r.get("actual_dir") or "PENDING",
+                    "unique_twins_count": int(d_res.get("final_count") or 0),
+                    "base_p0": round(p0_v, PRICE_DECIMALS) if p0_v > 0.0 else None,
+                }
+            )
+
+        weekly_tie_dir = "UP"
+        weekly_row_date: Optional[str] = None
+        weekly_win_rate_pct: Optional[float] = None
+        weekly_vote_ratio: Optional[str] = None
+        try:
+            wk_target_hint = week_trading_rows[-1]["date"]
+            for wk_item in audit.get("weekly_dates") or []:
+                wk_d = str(wk_item.get("date") or "")
+                if wk_d and self._monday_of_iso_date(wk_d) == target_monday:
+                    wk_target_hint = wk_d
+                    break
+            w_res = self.smart_engine.run_auto_for_target(
+                profile_id=prof["id"],
+                parquet_path=pq_path,
+                conn=None,
+                tbl="",
+                target_date=wk_target_hint,
+                chain_steps=[],
+                min_samples=5,
+                include_today=False,
+                timeframe="weekly",
+                reference_chains=weekly_chains_state["chains"],
+                ensemble_id="weekly_ens_ref3_aligned",
+            )
+            weekly_tie_dir = str(w_res.get("predicted_dir") or "UP").upper()
+            weekly_row_date = str(w_res.get("target_date") or wk_target_hint)
+            weekly_win_rate_pct = round(float(w_res.get("win_rate_pct") or 50.0), 2)
+            w_ens = w_res.get("ensemble") or {}
+            if w_ens.get("agree_count") is not None and w_ens.get("total_members") is not None:
+                weekly_vote_ratio = f"{int(w_ens['agree_count'])}/{int(w_ens['total_members'])}"
+        except Exception:
+            weekly_tie_dir = "UP"
+
+        trading_date_set = {d["date"] for d in day_signals}
+        if anchor_date in trading_date_set:
+            selected_day_for_plan = anchor_date
+        else:
+            first_pend_in_wk = next(
+                (d["date"] for d in day_signals if str(d.get("actual_dir") or "").upper() == "PENDING"),
+                None,
+            )
+            selected_day_for_plan = first_pend_in_wk or day_signals[-1]["date"]
+
+        playbook = classify_weekly_pattern(
+            day_signals,
+            weekly_tie_dir=weekly_tie_dir,
+            block_mode=eff_mode,
+            selected_date=selected_day_for_plan,
+        )
+
+        fb_share, fb_src = self._resolve_fallback_amzn_share_price(prof["id"], pq_path, candidate_p0)
+        quote = self.kalshi_manager.fetch_perp_market_snapshot(
+            fallback_share_price=fb_share,
+            fallback_source=fb_src,
+            force_refresh=force_refresh_quote,
+        )
+
+        sh_px = float(quote.get("share_price_usd") or fb_share or 0.0)
+        c_size = float(quote.get("contract_size") or PERP_DEFAULT_CONTRACT_SIZE)
+        c_step = float(quote.get("minimum_quantity") or PERP_DEFAULT_MIN_QTY)
+
+        for dp in playbook.get("days") or []:
+            d_calc = compute_perp_delta_rebalance(
+                target_sign=int(dp["target_sign"]),
+                base_budget_usd=eff_budget,
+                target_leverage=float(dp["target_leverage"]),
+                share_price_usd=sh_px,
+                current_contracts=0.0,
+                contract_size=c_size,
+                contract_step=c_step,
+            )
+            dp["target_contracts"] = d_calc["target_contracts"]
+            dp["target_shares_equiv"] = d_calc["target_shares_equiv"]
+            dp["target_notional_usd"] = d_calc["target_notional_usd"]
+
+        if playbook.get("active_day_index") is not None and playbook.get("days"):
+            playbook["active_day_plan"] = playbook["days"][int(playbook["active_day_index"])]
+
+        paper_snap = self.perp_ledger.snapshot_with_mark(
+            share_price_usd=sh_px,
+            base_budget_usd=eff_budget,
+            contract_size=c_size,
+        )
+        live_acct = self.kalshi_manager.fetch_perp_account_state()
+
+        active_cur_contracts = (
+            float(live_acct.get("current_contracts") or 0.0)
+            if (exec_mode == "LIVE" and live_acct.get("margin_enabled"))
+            else float(paper_snap.get("current_contracts") or 0.0)
+        )
+        active_day = playbook.get("active_day_plan") or {}
+        delta_preview = compute_perp_delta_rebalance(
+            target_sign=int(active_day.get("target_sign") or 0),
+            base_budget_usd=eff_budget,
+            target_leverage=float(active_day.get("target_leverage") or 0.0),
+            share_price_usd=sh_px,
+            current_contracts=active_cur_contracts,
+            contract_size=c_size,
+            contract_step=c_step,
+        )
+
+        # Build compact recent + upcoming weeks list for quick week switcher in Tab 2
+        weeks_by_monday: Dict[str, Dict[str, Any]] = {}
+        for r in all_daily:
+            d_s = str(r["date"])
+            dt_o = datetime.date.fromisoformat(d_s)
+            if dt_o.weekday() >= 5:
+                continue
+            mon_s = (dt_o - datetime.timedelta(days=dt_o.weekday())).isoformat()
+            ent = weeks_by_monday.get(mon_s)
+            if ent is None:
+                weeks_by_monday[mon_s] = {
+                    "week_monday": mon_s,
+                    "first_date": d_s,
+                    "last_date": d_s,
+                    "status": "PENDING" if str(r.get("actual_dir") or "").upper() == "PENDING" else "SETTLED",
+                }
+            else:
+                ent["last_date"] = d_s
+                if str(r.get("actual_dir") or "").upper() == "PENDING":
+                    ent["status"] = "PENDING"
+        all_weeks_sorted = [weeks_by_monday[k] for k in sorted(weeks_by_monday.keys())]
+        settled_wks = [w for w in all_weeks_sorted if w["status"] == "SETTLED"][-12:]
+        pending_wks = [w for w in all_weeks_sorted if w["status"] == "PENDING"][:12]
+        cur_mon_s = target_monday.isoformat()
+        recent_and_upcoming = settled_wks + pending_wks
+        if cur_mon_s in weeks_by_monday and not any(w["week_monday"] == cur_mon_s for w in recent_and_upcoming):
+            recent_and_upcoming.insert(0, weeks_by_monday[cur_mon_s])
+
+        return {
+            "has_dataset": True,
+            "strategy_id": PLAYBOOK_STRATEGY_ID,
+            "ticker": PERP_MARKET_TICKER,
+            "profile_id": prof["id"],
+            "execution_mode": exec_mode,
+            "autopilot_enabled": bool(cfg.get("enabled", False)),
+            "perp_enabled": bool(cfg.get("perp_enabled", True)),
+            "block_mode": eff_mode,
+            "base_budget_usd": eff_budget,
+            "max_safe_leverage": PERP_MAX_SAFE_LEVERAGE,
+            "week_monday": cur_mon_s,
+            "week_friday": (target_monday + datetime.timedelta(days=4)).isoformat(),
+            "selected_date": selected_day_for_plan,
+            "weekly_row_date": weekly_row_date,
+            "weekly_tie_signal": {
+                "chain_id": "weekly_ens_ref3_aligned",
+                "predicted_dir": weekly_tie_dir,
+                "vote_ratio_label": weekly_vote_ratio,
+                "win_rate_pct": weekly_win_rate_pct,
+            },
+            "holiday_skipped_dates": holiday_skipped_dates,
+            "available_weeks": recent_and_upcoming,
+            "playbook": playbook,
+            "quote": quote,
+            "paper_ledger": paper_snap,
+            "live_account": live_acct,
+            "delta_preview": delta_preview,
+        }
+
+    def execute_perp_delta_rebalance(
+        self,
+        *,
+        profile_id: Optional[str] = None,
+        target_date: Optional[str] = None,
+        mode: Optional[str] = None,
+        confirm_live: bool = False,
+        block_mode: Optional[str] = None,
+        base_budget_usd: Optional[float] = None,
+        preserve_aligned_hold: bool = True,
+        custom_share_price: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Execute a single Simple Delta Rebalance step (`delta = target_contracts - current_contracts`)
+        for `KXAMZNPERP` in either `DRY_RUN` (paper ledger with `0.02%` Maker fee) or `LIVE`
+        (Kalshi Margin API Maker-First `post_only=True` with safe bounded limit fallback).
+        """
+        with self._cycle_thread_lock:
+            cfg = self.get_config()
+            eff_exec_mode = str(mode or cfg.get("execution_mode") or "DRY_RUN").strip().upper().replace("-", "_")
+            if eff_exec_mode not in ("DRY_RUN", "LIVE"):
+                raise ValueError("حالت اجرای تطبیق پوزیشن پرپ باید 'DRY_RUN' یا 'LIVE' باشد.")
+
+            snap = self.build_weekly_perp_playbook_snapshot(
+                profile_id=profile_id,
+                target_date=target_date,
+                block_mode=block_mode,
+                base_budget_usd=base_budget_usd,
+                force_refresh_quote=(eff_exec_mode == "LIVE"),
+            )
+            if not snap.get("has_dataset") or not (snap.get("playbook") or {}).get("active_day_plan"):
+                raise ValueError("دیتاست آمازون (AMZN) خالی است؛ ابتدا فایل اکسل ۹۴ ستونی را بارگذاری کنید.")
+
+            pb = snap["playbook"]
+            active_day = pb["active_day_plan"]
+            quote = dict(snap["quote"])
+            eff_budget = float(snap["base_budget_usd"])
+            c_size = float(quote.get("contract_size") or PERP_DEFAULT_CONTRACT_SIZE)
+            c_step = float(quote.get("minimum_quantity") or PERP_DEFAULT_MIN_QTY)
+
+            if custom_share_price is not None and float(custom_share_price) > 0.0:
+                sh_px = round(float(custom_share_price), 4)
+                quote["share_price_usd"] = round(sh_px, 2)
+                quote["contract_mark_price"] = round(sh_px * c_size, 4)
+            else:
+                sh_px = float(quote.get("share_price_usd") or 0.0)
+
+            if eff_exec_mode == "DRY_RUN":
+                res = self.perp_ledger.apply_paper_rebalance(
+                    target_date=str(active_day["date"]),
+                    pattern_code=str(pb["pattern_code"]),
+                    category=str(pb["category"]),
+                    target_sign=int(active_day["target_sign"]),
+                    target_leverage=float(active_day["target_leverage"]),
+                    base_budget_usd=eff_budget,
+                    share_price_usd=sh_px,
+                    contract_size=c_size,
+                    contract_step=c_step,
+                    preserve_aligned_hold=preserve_aligned_hold,
+                )
+                self._push_event(
+                    "INFO",
+                    f"[DRY_RUN · {PERP_MARKET_TICKER}] {active_day['date']} ({pb['pattern_code']} · {pb['category']}): {res['message_fa']}",
+                    timeframe="weekly",
+                    target_date=str(active_day["date"]),
+                    event_ticker=PERP_MARKET_TICKER,
+                )
+                refreshed = self.build_weekly_perp_playbook_snapshot(
+                    profile_id=profile_id,
+                    target_date=str(active_day["date"]),
+                    block_mode=snap["block_mode"],
+                    base_budget_usd=eff_budget,
+                    force_refresh_quote=False,
+                )
+                return {
+                    "mode": "DRY_RUN",
+                    **res,
+                    "playbook": refreshed["playbook"],
+                    "snapshot": refreshed,
+                }
+
+            # LIVE Kalshi Perps / Margin execution path
+            if not confirm_live:
+                raise PermissionError(
+                    "برای ارسال سفارش واقعی (LIVE) روی قرارداد دائمی KXAMZNPERP، تایید صریح confirm_live=True الزامی است."
+                )
+            k_st = self.kalshi_manager.get_public_status()
+            if not k_st.get("connected"):
+                raise PermissionError(
+                    "کلید API کالشی متصل نیست؛ امکان ارسال سفارش واقعی (LIVE) روی KXAMZNPERP وجود ندارد."
+                )
+
+            acct = self.kalshi_manager.fetch_perp_account_state()
+            if not acct.get("margin_enabled"):
+                raise PermissionError(
+                    f"دسترسی Kalshi Margin/Perps روی حساب فعال نیست یا خطا رخ داد: {acct.get('error') or 'margin_disabled'}"
+                )
+
+            canceled_resting_ids: List[str] = []
+            for ro in acct.get("resting_orders") or []:
+                oid = str(ro.get("order_id") or "").strip()
+                if oid:
+                    self.kalshi_manager.cancel_perp_order(oid)
+                    canceled_resting_ids.append(oid)
+            if canceled_resting_ids:
+                acct = self.kalshi_manager.fetch_perp_account_state()
+
+            cur_live_contracts = float(acct.get("current_contracts") or 0.0)
+            plan = compute_perp_delta_rebalance(
+                target_sign=int(active_day["target_sign"]),
+                base_budget_usd=eff_budget,
+                target_leverage=float(active_day["target_leverage"]),
+                share_price_usd=sh_px,
+                current_contracts=cur_live_contracts,
+                contract_size=c_size,
+                contract_step=c_step,
+            )
+
+            if not plan["ok"] or not plan["should_trade"]:
+                refreshed = self.build_weekly_perp_playbook_snapshot(
+                    profile_id=profile_id,
+                    target_date=str(active_day["date"]),
+                    block_mode=snap["block_mode"],
+                    base_budget_usd=eff_budget,
+                    force_refresh_quote=False,
+                )
+                return {
+                    "ok": plan["ok"],
+                    "mode": "LIVE",
+                    "executed": False,
+                    "action": plan["action"],
+                    "message_fa": plan["reason_fa"],
+                    "canceled_resting_ids": canceled_resting_ids,
+                    "delta_plan": plan,
+                    "playbook": refreshed["playbook"],
+                    "snapshot": refreshed,
+                }
+
+            live_order = self.kalshi_manager.place_perp_maker_first_order(
+                side=str(plan["order_side"]),
+                count=float(plan["order_count"]),
+                snapshot=quote,
+            )
+            msg_live = (
+                f"[LIVE · {PERP_MARKET_TICKER}] سفارش {plan['order_side']} به تعداد {plan['order_count_str']} قرارداد "
+                f"({live_order['execution_style']}) ثبت شد."
+            )
+            self._push_event(
+                "SUCCESS",
+                msg_live,
+                timeframe="weekly",
+                target_date=str(active_day["date"]),
+                event_ticker=PERP_MARKET_TICKER,
+            )
+            refreshed = self.build_weekly_perp_playbook_snapshot(
+                profile_id=profile_id,
+                target_date=str(active_day["date"]),
+                block_mode=snap["block_mode"],
+                base_budget_usd=eff_budget,
+                force_refresh_quote=True,
+            )
+            return {
+                "ok": True,
+                "mode": "LIVE",
+                "executed": True,
+                "action": plan["action"],
+                "message_fa": msg_live,
+                "canceled_resting_ids": canceled_resting_ids,
+                "live_order": live_order,
+                "delta_plan": plan,
+                "playbook": refreshed["playbook"],
+                "snapshot": refreshed,
+            }
+
+    def reset_paper_perp_ledger(
+        self,
+        *,
+        profile_id: Optional[str] = None,
+        target_date: Optional[str] = None,
+        base_budget_usd: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        cfg = self.get_config()
+        eff_bud = float(base_budget_usd if base_budget_usd is not None else cfg.get("perp_base_budget_usd", 100.0))
+        self.perp_ledger.reset(base_budget_usd=eff_bud)
+        snap = self.build_weekly_perp_playbook_snapshot(
+            profile_id=profile_id,
+            target_date=target_date,
+            base_budget_usd=eff_bud,
+            force_refresh_quote=False,
+        )
+        return {
+            "ok": True,
+            "message_fa": "دفتر کل پوزیشن کاغذی KXAMZNPERP با موفقیت صفر و ریست شد.",
+            "snapshot": snap,
+        }
+
