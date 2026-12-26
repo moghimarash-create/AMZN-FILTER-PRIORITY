@@ -6,12 +6,17 @@ Key Design Guarantees:
 - Account safety enforced strictly by hard leverage ceiling `<= 2.5x` (well below Kalshi's ~4.96x cap).
 - Pure, linear, stateless pattern classification across all 32 5-day patterns (`2^5`) and 16 4-day
   half-holiday patterns (`2^4`), partitioned deterministically into:
-    1. `TREND_HOLD`       (`c_count <= 1`: 12 5-day patterns, 2.5x on 5-0 / 2.0x on 4-1, full-week hold)
-    2. `BLOCK_INFLECTION` (`c_count >= 2` with `"AAA"` or (`"AA"` and `"CC"`): 10 5-day patterns + 4D `UUDD`/`DDUU`,
-                           supporting `TWO_WAY_FLIP` (default) and `ONE_WAY_WAIT`)
-    3. `ZIGZAG_SKIP`      (remaining 10 5-day alternating patterns + 4D `UDUD`/`DUDU`/`UDDU`/`DUUD`: `0.0x` `NO_TRADE`)
-- Simple Delta Rebalance (`delta = target_contracts - current_contracts`) with complete zero-division guards
-  and atomic `DRY_RUN` Paper Perp Ledger (`0.02%` Maker fee) stored in `/app/data/perp_paper_ledger.json`.
+    1. `TREND_HOLD`         (`c_count <= 1`: 12 5-day patterns, 2.5x on 5-0 / 2.0x on 4-1, full-week hold)
+    2. `BLOCK_INFLECTION`   (`c_count >= 2` with `"AAA"` or (`"AA"` and `"CC"`): 10 5-day patterns + 4D `UUDD`/`DDUU`,
+                             supporting `TWO_WAY_FLIP` (default) and `ONE_WAY_WAIT`)
+    3. `ZIGZAG_WEEKLY_OPEN` (remaining 10 5-day alternating patterns + 4D `UDUD`/`DUDU`/`UDDU`/`DUUD`:
+                             `WEEKLY_TREND_OPEN` (default) holds a single fixed weekly position from Week Open `P0`
+                             in `weekly_ens_ref3_aligned` direction with `2.0x` on `3/3` and `1.0x` on `2/3` without
+                             mid-week rotation/exit, with optional switch to `NO_TRADE` `0.0x`)
+- Simple Delta Rebalance (`delta = target_contracts - current_contracts`) dividing target dollar notional strictly
+  by the `0.02`-share `KXAMZNPERP` contract dollar price (`contract_price_usd = share_price_usd * 0.02`), with
+  complete zero-division guards and atomic `DRY_RUN` Paper Perp Ledger (`0.02%` Maker fee) stored in
+  `/app/data/perp_paper_ledger.json`.
 """
 from __future__ import annotations
 
@@ -41,21 +46,36 @@ PLAYBOOK_STRATEGY_ID = "KXAMZNPERP_WEEKLY_32_PLAYBOOK_V1"
 
 CATEGORY_TREND_HOLD = "TREND_HOLD"
 CATEGORY_BLOCK_INFLECTION = "BLOCK_INFLECTION"
-CATEGORY_ZIGZAG_SKIP = "ZIGZAG_SKIP"
+CATEGORY_ZIGZAG_WEEKLY_OPEN = "ZIGZAG_WEEKLY_OPEN"
+# Backward-compatible Python symbol alias
+CATEGORY_ZIGZAG_SKIP = CATEGORY_ZIGZAG_WEEKLY_OPEN
 
 BLOCK_MODE_TWO_WAY_FLIP = "TWO_WAY_FLIP"
 BLOCK_MODE_ONE_WAY_WAIT = "ONE_WAY_WAIT"
 VALID_BLOCK_MODES = (BLOCK_MODE_TWO_WAY_FLIP, BLOCK_MODE_ONE_WAY_WAIT)
 
+ZIGZAG_MODE_WEEKLY_TREND_OPEN = "WEEKLY_TREND_OPEN"
+ZIGZAG_MODE_NO_TRADE = "NO_TRADE"
+VALID_ZIGZAG_MODES = (ZIGZAG_MODE_WEEKLY_TREND_OPEN, ZIGZAG_MODE_NO_TRADE)
+
 CATEGORY_LABELS_FA: Dict[str, str] = {
     CATEGORY_TREND_HOLD: "دسته ۱ · نگهداری یکسره روند هفتگی (TREND_HOLD)",
     CATEGORY_BLOCK_INFLECTION: "دسته ۲ · چرخش بلوکی دوفازی (BLOCK_INFLECTION)",
-    CATEGORY_ZIGZAG_SKIP: "دسته ۳ · زیگزاگ فرسایشی — عدم معامله (ZIGZAG_SKIP)",
+    CATEGORY_ZIGZAG_WEEKLY_OPEN: (
+        "دسته ۳ · زیگزاگ روزانه ← ورود واحد با ترند هفتگی از اوپن هفته (۳/۳=۲.۰x ، ۲/۳=۱.۰x)"
+    ),
 }
 
 BLOCK_MODE_LABELS_FA: Dict[str, str] = {
     BLOCK_MODE_TWO_WAY_FLIP: "مد دوطرفه بلوکی (Flip 2+3 · پیش‌فرض)",
     BLOCK_MODE_ONE_WAY_WAIT: "مد تک‌جهته (صبر نقد در پولبک · 0x → maj_dir)",
+}
+
+ZIGZAG_MODE_LABELS_FA: Dict[str, str] = {
+    ZIGZAG_MODE_WEEKLY_TREND_OPEN: (
+        "زیگزاگ روزانه ← ورود واحد با ترند هفتگی از اوپن هفته (۳/۳=۲.۰x ، ۲/۳=۱.۰x · پیش‌فرض)"
+    ),
+    ZIGZAG_MODE_NO_TRADE: "عدم معامله در هفته زیگزاگ (NO_TRADE · 0.0x)",
 }
 
 WEEKDAY_FA_BY_SHORT: Dict[str, str] = {
@@ -90,6 +110,24 @@ def _finite_float(val: Any, default: float = 0.0) -> float:
 def normalize_block_mode(mode: Optional[str]) -> str:
     m = str(mode or BLOCK_MODE_TWO_WAY_FLIP).strip().upper()
     return m if m in VALID_BLOCK_MODES else BLOCK_MODE_TWO_WAY_FLIP
+
+
+def normalize_zigzag_mode(mode: Optional[str]) -> str:
+    m = str(mode or ZIGZAG_MODE_WEEKLY_TREND_OPEN).strip().upper()
+    return m if m in VALID_ZIGZAG_MODES else ZIGZAG_MODE_WEEKLY_TREND_OPEN
+
+
+def compute_zigzag_weekly_leverage(weekly_agree_count: int, weekly_total_members: int = 3) -> float:
+    """
+    Category 3 (`ZIGZAG_WEEKLY_OPEN`) fixed weekly leverage rule:
+    - `3/3` weekly reference consensus (`weekly_agree_count >= 3`) -> `2.0x`
+    - `2/3` weekly reference consensus (`weekly_agree_count < 3`)  -> `1.0x`
+    Always clamped strictly to `<= PERP_MAX_SAFE_LEVERAGE` (`2.50x`).
+    """
+    tot = max(1, int(weekly_total_members or 3))
+    ag = max(1, min(tot, int(weekly_agree_count if weekly_agree_count is not None else 3)))
+    raw = 2.0 if ag >= 3 else 1.0
+    return round(min(PERP_MAX_SAFE_LEVERAGE, max(0.0, raw)), 2)
 
 
 def normalize_dir_token(raw_dir: Any) -> str:
@@ -151,25 +189,30 @@ def classify_shape_category(shape_code: str) -> str:
       1. `TREND_HOLD`: `c_count <= 1` (5-0 and 4-1 in 5D weeks -> 12 patterns; 4-0 and 3-1 in 4D weeks -> 10 patterns)
       2. `BLOCK_INFLECTION`: `c_count >= 2` and (`"AAA" in shape_code` or (`"AA" in shape_code` and `"CC" in shape_code`))
          (10 5-day patterns: DDUUU, UUDDD, UUUDD, DDDUU, DUUUD, UDDDU, UUDDU, DDUUD, UDDUU, DUUDD + 4D UUDD, DDUU)
-      3. `ZIGZAG_SKIP`: all remaining alternating zigzag patterns
+      3. `ZIGZAG_WEEKLY_OPEN`: all remaining alternating zigzag patterns
          (10 5-day patterns: UDUDU, DUDUD, UUDUD, DDUDU, UDUUD, DUDDU, UDDUD, DUUDU, UDUDD, DUDUU + 4D UDUD, DUDU, UDDU, DUUD)
     """
     clean_shape = "".join(ch for ch in str(shape_code or "").upper() if ch in ("A", "C"))
     if not clean_shape:
-        return CATEGORY_ZIGZAG_SKIP
+        return CATEGORY_ZIGZAG_WEEKLY_OPEN
     c_count = clean_shape.count("C")
     if c_count <= 1:
         return CATEGORY_TREND_HOLD
     if ("AAA" in clean_shape) or ("AA" in clean_shape and "CC" in clean_shape):
         return CATEGORY_BLOCK_INFLECTION
-    return CATEGORY_ZIGZAG_SKIP
+    return CATEGORY_ZIGZAG_WEEKLY_OPEN
 
 
 def classify_weekly_pattern(
     day_signals: Sequence[Dict[str, Any]],
     *,
     weekly_tie_dir: str = "UP",
+    weekly_agree_count: int = 3,
+    weekly_total_members: int = 3,
+    weekly_win_rate_pct: Optional[float] = None,
+    week_open_p0: Optional[float] = None,
     block_mode: str = BLOCK_MODE_TWO_WAY_FLIP,
+    zigzag_mode: str = ZIGZAG_MODE_WEEKLY_TREND_OPEN,
     selected_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
@@ -177,7 +220,19 @@ def classify_weekly_pattern(
     and return the complete deterministic 32-pattern playbook plan (zero stop-loss, hard cap <= 2.5x).
     """
     eff_mode = normalize_block_mode(block_mode)
+    eff_zigzag_mode = normalize_zigzag_mode(zigzag_mode)
     norm_tie_dir = normalize_dir_token(weekly_tie_dir)
+    weekly_sign = dir_to_sign(norm_tie_dir)
+    w_tot = max(1, int(weekly_total_members or 3))
+    w_agree = max(1, min(w_tot, int(weekly_agree_count if weekly_agree_count is not None else 3)))
+    w_vote_label = f"{w_agree}/{w_tot}"
+    w_win_clean = round(_finite_float(weekly_win_rate_pct, 0.0), 2) if weekly_win_rate_pct is not None else None
+    clean_week_p0 = round(_finite_pos(week_open_p0, 0.0), 2) if _finite_pos(week_open_p0, 0.0) > 0.0 else None
+    zigzag_weekly_lev = (
+        compute_zigzag_weekly_leverage(w_agree, w_tot)
+        if eff_zigzag_mode == ZIGZAG_MODE_WEEKLY_TREND_OPEN
+        else 0.0
+    )
 
     if not day_signals:
         return {
@@ -185,21 +240,32 @@ def classify_weekly_pattern(
             "ticker": PERP_MARKET_TICKER,
             "stop_loss": None,
             "max_safe_leverage": PERP_MAX_SAFE_LEVERAGE,
+            "exchange_max_leverage": PERP_EXCHANGE_MAX_LEVERAGE,
             "block_mode": eff_mode,
             "block_mode_label_fa": BLOCK_MODE_LABELS_FA[eff_mode],
+            "zigzag_mode": eff_zigzag_mode,
+            "zigzag_mode_label_fa": ZIGZAG_MODE_LABELS_FA[eff_zigzag_mode],
             "trading_days_count": 0,
             "up_days_count": 0,
             "down_days_count": 0,
             "tie_broken_by_weekly": False,
             "weekly_tie_dir": norm_tie_dir,
+            "weekly_trend_dir": norm_tie_dir,
+            "weekly_trend_sign": weekly_sign,
+            "weekly_agree_count": w_agree,
+            "weekly_total_members": w_tot,
+            "weekly_vote_ratio_label": w_vote_label,
+            "weekly_win_rate_pct": w_win_clean,
+            "weekly_zigzag_leverage": zigzag_weekly_lev,
+            "week_open_p0": clean_week_p0,
             "maj_dir": norm_tie_dir,
-            "maj_sign": dir_to_sign(norm_tie_dir),
+            "maj_sign": weekly_sign,
             "pattern_code": "",
             "shape_code": "",
             "a_count": 0,
             "c_count": 0,
-            "category": CATEGORY_ZIGZAG_SKIP,
-            "category_label_fa": CATEGORY_LABELS_FA[CATEGORY_ZIGZAG_SKIP],
+            "category": CATEGORY_ZIGZAG_WEEKLY_OPEN,
+            "category_label_fa": CATEGORY_LABELS_FA[CATEGORY_ZIGZAG_WEEKLY_OPEN],
             "command": "NO_TRADE",
             "command_label_fa": "بدون داده روزانه هفته — عدم معامله (0.0x)",
             "active_day_index": None,
@@ -256,6 +322,8 @@ def classify_weekly_pattern(
     category = classify_shape_category(shape_code)
     run_lengths = compute_contiguous_run_lengths(shape_code)
 
+    p0_note_suffix = f" (اوپن هفته P₀=${clean_week_p0:.2f})" if clean_week_p0 is not None else " (از اوپن اول هفته P₀)"
+
     day_plans: List[Dict[str, Any]] = []
     for idx, d in enumerate(parsed_days):
         role_ch = shape_code[idx]
@@ -294,10 +362,19 @@ def classify_weekly_pattern(
                         action_tag = "ISOLATED_C_FLAT"
                         note_fa = "مد دوطرفه بلوکی: تک‌روز مخالف جداافتاده (۱روزه) ➔ صبر نقد (0.0x)"
         else:
-            t_sign = 0
-            raw_lev = 0.0
-            action_tag = "NO_TRADE_ZIGZAG"
-            note_fa = "هفته زیگزاگ متناوب ➔ عدم معامله (NO_TRADE · 0.0x) برای جلوگیری از فرسایش سرمایه"
+            if eff_zigzag_mode == ZIGZAG_MODE_WEEKLY_TREND_OPEN:
+                t_sign = weekly_sign
+                raw_lev = zigzag_weekly_lev
+                action_tag = "HOLD_WEEKLY_TREND_OPEN"
+                note_fa = (
+                    f"زیگزاگ روزانه ← نگهداری واحد ترند هفتگی ({norm_tie_dir} · توافق {w_vote_label})"
+                    f"{p0_note_suffix} با اهرم ثابت {raw_lev:.1f}x تا پایان هفته"
+                )
+            else:
+                t_sign = 0
+                raw_lev = 0.0
+                action_tag = "NO_TRADE_ZIGZAG"
+                note_fa = "مد انتخابی عدم معامله در زیگزاگ (NO_TRADE · 0.0x) برای کل روزهای هفته"
 
         clamped_lev = 0.0 if t_sign == 0 else round(min(PERP_MAX_SAFE_LEVERAGE, max(0.0, raw_lev)), 2)
         signed_lev = round(float(t_sign) * clamped_lev, 2)
@@ -317,16 +394,27 @@ def classify_weekly_pattern(
             }
         )
 
-    if category == CATEGORY_ZIGZAG_SKIP:
-        command = "NO_TRADE"
-        command_fa = "عدم معامله کل هفته (NO_TRADE · اهرم 0.0x روی تمام روزها)"
+    if category == CATEGORY_ZIGZAG_WEEKLY_OPEN:
+        if eff_zigzag_mode == ZIGZAG_MODE_WEEKLY_TREND_OPEN:
+            cat_label_fa = CATEGORY_LABELS_FA[CATEGORY_ZIGZAG_WEEKLY_OPEN]
+            command = f"WEEKLY_TREND_OPEN_{norm_tie_dir}_{zigzag_weekly_lev:.1f}X"
+            command_fa = (
+                f"زیگزاگ روزانه ← ورود واحد {'لانگ' if weekly_sign > 0 else 'شورت'} ({norm_tie_dir})"
+                f"{p0_note_suffix} با ترند هفتگی (توافق {w_vote_label} ➔ اهرم ثابت {zigzag_weekly_lev:.1f}x) بدون چرخش یا خروج وسط هفته"
+            )
+        else:
+            cat_label_fa = "دسته ۳ · زیگزاگ روزانه — عدم معامله انتخابی (NO_TRADE · 0.0x)"
+            command = "NO_TRADE"
+            command_fa = "عدم معامله کل هفته (مد انتخابی NO_TRADE · اهرم 0.0x روی تمام روزها)"
     elif category == CATEGORY_TREND_HOLD:
+        cat_label_fa = CATEGORY_LABELS_FA[CATEGORY_TREND_HOLD]
         fixed_lev = 2.5 if c_count == 0 else 2.0
         command = f"HOLD_{maj_dir}_{fixed_lev:.1f}X"
         command_fa = (
             f"نگهداری یکسره {'لانگ' if maj_sign > 0 else 'شورت'} ({maj_dir}) از ابتدای هفته تا پایان هفته با اهرم ثابت {fixed_lev:.1f}x"
         )
     else:
+        cat_label_fa = CATEGORY_LABELS_FA[CATEGORY_BLOCK_INFLECTION]
         command = f"BLOCK_{eff_mode}"
         command_fa = (
             "اجرای دوفازی بلوکی: موج مخالف ≥۲روزه با 1.5x و چرخش به موج اصلی 2.0x/2.5x"
@@ -356,11 +444,21 @@ def classify_weekly_pattern(
         "exchange_max_leverage": PERP_EXCHANGE_MAX_LEVERAGE,
         "block_mode": eff_mode,
         "block_mode_label_fa": BLOCK_MODE_LABELS_FA[eff_mode],
+        "zigzag_mode": eff_zigzag_mode,
+        "zigzag_mode_label_fa": ZIGZAG_MODE_LABELS_FA[eff_zigzag_mode],
         "trading_days_count": len(day_plans),
         "up_days_count": up_days,
         "down_days_count": down_days,
         "tie_broken_by_weekly": tie_broken_by_weekly,
         "weekly_tie_dir": norm_tie_dir,
+        "weekly_trend_dir": norm_tie_dir,
+        "weekly_trend_sign": weekly_sign,
+        "weekly_agree_count": w_agree,
+        "weekly_total_members": w_tot,
+        "weekly_vote_ratio_label": w_vote_label,
+        "weekly_win_rate_pct": w_win_clean,
+        "weekly_zigzag_leverage": zigzag_weekly_lev,
+        "week_open_p0": clean_week_p0,
         "maj_dir": maj_dir,
         "maj_sign": maj_sign,
         "pattern_code": pattern_code,
@@ -368,7 +466,7 @@ def classify_weekly_pattern(
         "a_count": a_count,
         "c_count": c_count,
         "category": category,
-        "category_label_fa": CATEGORY_LABELS_FA[category],
+        "category_label_fa": cat_label_fa,
         "command": command,
         "command_label_fa": command_fa,
         "active_day_index": active_idx,
@@ -382,7 +480,11 @@ def evaluate_pattern_code(
     *,
     agree_counts: Optional[Sequence[int]] = None,
     weekly_tie_dir: str = "UP",
+    weekly_agree_count: int = 3,
+    weekly_total_members: int = 3,
+    week_open_p0: Optional[float] = None,
     block_mode: str = BLOCK_MODE_TWO_WAY_FLIP,
+    zigzag_mode: str = ZIGZAG_MODE_WEEKLY_TREND_OPEN,
 ) -> Dict[str, Any]:
     """Convenience pure evaluator for a compact pattern string like `'DDUUU'` or `'UDUD'`."""
     letters = [ch for ch in str(pattern_code or "").strip().upper() if ch in ("U", "D")]
@@ -403,16 +505,33 @@ def evaluate_pattern_code(
     return classify_weekly_pattern(
         signals,
         weekly_tie_dir=weekly_tie_dir,
+        weekly_agree_count=weekly_agree_count,
+        weekly_total_members=weekly_total_members,
+        week_open_p0=week_open_p0,
         block_mode=block_mode,
+        zigzag_mode=zigzag_mode,
     )
 
 
-def generate_all_32_patterns_catalog(block_mode: str = BLOCK_MODE_TWO_WAY_FLIP) -> List[Dict[str, Any]]:
+def generate_all_32_patterns_catalog(
+    block_mode: str = BLOCK_MODE_TWO_WAY_FLIP,
+    zigzag_mode: str = ZIGZAG_MODE_WEEKLY_TREND_OPEN,
+    weekly_tie_dir: str = "UP",
+    weekly_agree_count: int = 3,
+) -> List[Dict[str, Any]]:
     """Generate the complete deterministic table of all 32 5-day patterns (`UUUUU` .. `DDDDD`)."""
     out: List[Dict[str, Any]] = []
     for tup in itertools.product(("U", "D"), repeat=5):
         code = "".join(tup)
-        out.append(evaluate_pattern_code(code, block_mode=block_mode))
+        out.append(
+            evaluate_pattern_code(
+                code,
+                weekly_tie_dir=weekly_tie_dir,
+                weekly_agree_count=weekly_agree_count,
+                block_mode=block_mode,
+                zigzag_mode=zigzag_mode,
+            )
+        )
     return out
 
 
@@ -447,15 +566,18 @@ def compute_perp_delta_rebalance(
     share_price_usd: float,
     current_contracts: float = 0.0,
     contract_size: float = PERP_DEFAULT_CONTRACT_SIZE,
+    contract_price_usd: Optional[float] = None,
     contract_step: float = PERP_DEFAULT_MIN_QTY,
     max_safe_leverage: float = PERP_MAX_SAFE_LEVERAGE,
 ) -> Dict[str, Any]:
     """
     Pure, linear Simple Delta Rebalance calculator for `KXAMZNPERP` with full division-by-zero guards:
       - `clamped_leverage = min(2.5x, max(0.0, target_leverage))` (0.0 when `target_sign == 0`)
-      - `contract_price_usd = share_price_usd * contract_size` (`0.02` AMZN shares/contract on Kalshi Perps,
-        or `1.0` when caller models 1-share contracts)
-      - `target_contracts = sign * floor((base_budget_usd * clamped_leverage / contract_price_usd) / contract_step) * contract_step`
+      - Each `1.00` `KXAMZNPERP` contract equals `contract_size = 0.02` AMZN shares, so
+        `contract_price_usd = share_price_usd * 0.02` (e.g. `$274.27 * 0.02 = $5.4854` per contract).
+      - Target dollar notional (`base_budget_usd * clamped_leverage`, e.g. `$100 * 2.0x = $200`) is divided
+        strictly by `contract_price_usd` (`$5.4854` -> `36.46` contracts of `0.02` shares each = `0.7292` shares),
+        NEVER by the 1-share price (`$274.27`).
       - `delta_contracts = target_contracts - current_contracts`
       - If `abs(delta_contracts) < contract_step`: `action = "HOLD"` (no order placed).
       - If `delta_contracts > 0`: `side = "bid"`, `order_count = abs(delta_contracts)`.
@@ -467,12 +589,16 @@ def compute_perp_delta_rebalance(
     eff_lev = 0.0 if clean_sign == 0 else round(min(cap_lev, max(0.0, raw_lev)), 4)
 
     budget = round(max(0.0, _finite_float(base_budget_usd, 0.0)), 2)
-    sh_price = _finite_pos(share_price_usd, 0.0)
     c_size = _finite_pos(contract_size, PERP_DEFAULT_CONTRACT_SIZE)
     c_step = _finite_pos(contract_step, PERP_DEFAULT_MIN_QTY)
     cur_cnt = round(_finite_float(current_contracts, 0.0), 4)
 
-    if sh_price <= 0.0 or c_size <= 0.0 or c_step <= 0.0:
+    explicit_c_px = _finite_pos(contract_price_usd, 0.0) if contract_price_usd is not None else 0.0
+    sh_price = _finite_pos(share_price_usd, 0.0)
+    if explicit_c_px > 0.0 and c_size > 0.0 and sh_price <= 0.0:
+        sh_price = round(explicit_c_px / c_size, 4)
+
+    if (sh_price <= 0.0 and explicit_c_px <= 0.0) or c_size <= 0.0 or c_step <= 0.0:
         return {
             "ok": False,
             "action": "SKIP_INVALID_PRICE",
@@ -498,8 +624,10 @@ def compute_perp_delta_rebalance(
             "estimated_maker_fee_usd": 0.0,
         }
 
-    contract_price_usd = round(sh_price * c_size, 6)
-    if contract_price_usd <= 0.0:
+    eff_contract_px = round(explicit_c_px, 6) if explicit_c_px > 0.0 else round(sh_price * c_size, 6)
+    if sh_price <= 0.0 and eff_contract_px > 0.0:
+        sh_price = round(eff_contract_px / c_size, 4)
+    if eff_contract_px <= 0.0:
         return {
             "ok": False,
             "action": "SKIP_INVALID_PRICE",
@@ -526,11 +654,11 @@ def compute_perp_delta_rebalance(
         }
 
     desired_abs_notional = budget * eff_lev
-    raw_abs_contracts = desired_abs_notional / contract_price_usd if clean_sign != 0 and budget > 0.0 else 0.0
+    raw_abs_contracts = desired_abs_notional / eff_contract_px if clean_sign != 0 and budget > 0.0 else 0.0
     quant_abs_contracts = quantize_down_to_step(raw_abs_contracts, c_step)
     target_contracts = round(float(clean_sign) * quant_abs_contracts, 4) if quant_abs_contracts >= c_step else 0.0
 
-    target_notional_usd = round(target_contracts * contract_price_usd, 2)
+    target_notional_usd = round(target_contracts * eff_contract_px, 2)
     eff_target_lev = round(abs(target_notional_usd) / budget, 4) if budget > 0.0 else 0.0
     raw_delta = round(target_contracts - cur_cnt, 4)
 
@@ -545,7 +673,7 @@ def compute_perp_delta_rebalance(
             "base_budget_usd": budget,
             "share_price_usd": round(sh_price, 4),
             "contract_size": c_size,
-            "contract_price_usd": round(contract_price_usd, 4),
+            "contract_price_usd": round(eff_contract_px, 4),
             "contract_step": c_step,
             "current_contracts": cur_cnt,
             "target_contracts": target_contracts,
@@ -573,7 +701,7 @@ def compute_perp_delta_rebalance(
             "base_budget_usd": budget,
             "share_price_usd": round(sh_price, 4),
             "contract_size": c_size,
-            "contract_price_usd": round(contract_price_usd, 4),
+            "contract_price_usd": round(eff_contract_px, 4),
             "contract_step": c_step,
             "current_contracts": cur_cnt,
             "target_contracts": target_contracts,
@@ -589,7 +717,7 @@ def compute_perp_delta_rebalance(
         }
 
     signed_exec_delta = round(order_count if order_side == "bid" else -order_count, 4)
-    order_notional = order_count * contract_price_usd
+    order_notional = order_count * eff_contract_px
     est_fee = round(order_notional * PERP_MAKER_FEE_RATE, 4)
     order_count_str = f"{int(round(order_count))}.00" if c_step >= 1.0 else f"{order_count:.2f}"
 
@@ -606,7 +734,7 @@ def compute_perp_delta_rebalance(
         "base_budget_usd": budget,
         "share_price_usd": round(sh_price, 4),
         "contract_size": c_size,
-        "contract_price_usd": round(contract_price_usd, 4),
+        "contract_price_usd": round(eff_contract_px, 4),
         "contract_step": c_step,
         "current_contracts": cur_cnt,
         "target_contracts": round(cur_cnt + signed_exec_delta, 4),
@@ -625,8 +753,9 @@ def compute_perp_delta_rebalance(
 class PaperPerpLedger:
     """
     Atomic persistent `DRY_RUN` Paper Perp Position Ledger in `/app/data/perp_paper_ledger.json`.
-    Tracks signed contracts, average entry price, current leverage, unrealized & realized PnL
-    with `0.02%` (`0.0002`) Maker fee, without touching `amzn.parquet` or `priority_chains.json`.
+    Tracks signed `0.02`-share contracts, average entry contract & share price, current leverage,
+    unrealized & realized PnL with `0.02%` (`0.0002`) Maker fee, without touching `amzn.parquet`
+    or `priority_chains.json`.
     """
 
     def __init__(self, data_dir: Path) -> None:
@@ -710,11 +839,15 @@ class PaperPerpLedger:
         share_price_usd: float,
         base_budget_usd: float,
         contract_size: float = PERP_DEFAULT_CONTRACT_SIZE,
+        contract_price_usd: Optional[float] = None,
     ) -> Dict[str, Any]:
         st = self.load()
         c_size = _finite_pos(contract_size, _finite_pos(st.get("contract_size"), PERP_DEFAULT_CONTRACT_SIZE))
         sh_px = _finite_pos(share_price_usd, 0.0)
-        mark_c_px = round(sh_px * c_size, 6) if sh_px > 0.0 else 0.0
+        explicit_c_px = _finite_pos(contract_price_usd, 0.0) if contract_price_usd is not None else 0.0
+        mark_c_px = round(explicit_c_px, 6) if explicit_c_px > 0.0 else (round(sh_px * c_size, 6) if sh_px > 0.0 else 0.0)
+        if sh_px <= 0.0 and mark_c_px > 0.0 and c_size > 0.0:
+            sh_px = round(mark_c_px / c_size, 2)
         cur_cnt = round(_finite_float(st.get("current_contracts"), 0.0), 4)
         avg_c_px = _finite_pos(st.get("avg_entry_contract_price"), 0.0)
         avg_sh_px = round(avg_c_px / c_size, 2) if (avg_c_px > 0.0 and c_size > 0.0) else 0.0
@@ -776,6 +909,7 @@ class PaperPerpLedger:
         base_budget_usd: float,
         share_price_usd: float,
         contract_size: float = PERP_DEFAULT_CONTRACT_SIZE,
+        contract_price_usd: Optional[float] = None,
         contract_step: float = PERP_DEFAULT_MIN_QTY,
         preserve_aligned_hold: bool = True,
     ) -> Dict[str, Any]:
@@ -789,6 +923,9 @@ class PaperPerpLedger:
             c_size = _finite_pos(contract_size, PERP_DEFAULT_CONTRACT_SIZE)
             c_step = _finite_pos(contract_step, PERP_DEFAULT_MIN_QTY)
             sh_px = _finite_pos(share_price_usd, 0.0)
+            explicit_c_px = _finite_pos(contract_price_usd, 0.0) if contract_price_usd is not None else 0.0
+            if sh_px <= 0.0 and explicit_c_px > 0.0 and c_size > 0.0:
+                sh_px = round(explicit_c_px / c_size, 4)
             budget = round(max(1.0, _finite_pos(base_budget_usd, 100.0)), 2)
             clean_sign = 1 if int(target_sign) > 0 else (-1 if int(target_sign) < 0 else 0)
             eff_lev = 0.0 if clean_sign == 0 else round(min(PERP_MAX_SAFE_LEVERAGE, max(0.0, float(target_leverage))), 4)
@@ -814,6 +951,7 @@ class PaperPerpLedger:
                     share_price_usd=sh_px,
                     base_budget_usd=budget,
                     contract_size=c_size,
+                    contract_price_usd=explicit_c_px if explicit_c_px > 0.0 else None,
                 )
                 return {
                     "ok": True,
@@ -845,6 +983,7 @@ class PaperPerpLedger:
                 share_price_usd=sh_px,
                 current_contracts=cur_cnt,
                 contract_size=c_size,
+                contract_price_usd=explicit_c_px if explicit_c_px > 0.0 else None,
                 contract_step=c_step,
             )
 
@@ -861,6 +1000,7 @@ class PaperPerpLedger:
                     share_price_usd=sh_px,
                     base_budget_usd=budget,
                     contract_size=c_size,
+                    contract_price_usd=explicit_c_px if explicit_c_px > 0.0 else None,
                 )
                 return {
                     "ok": plan["ok"],
@@ -872,7 +1012,8 @@ class PaperPerpLedger:
                 }
 
             delta = float(plan["delta_contracts"])
-            fill_c_px = quantize_price_to_tick(sh_px * c_size)
+            raw_fill_c_px = explicit_c_px if explicit_c_px > 0.0 else (sh_px * c_size)
+            fill_c_px = quantize_price_to_tick(raw_fill_c_px)
             avg_c_px = _finite_pos(st.get("avg_entry_contract_price"), 0.0)
             gross_realized = _finite_float(st.get("gross_realized_pnl_usd"), 0.0)
             total_fees = _finite_float(st.get("total_fees_usd"), 0.0)
@@ -927,7 +1068,7 @@ class PaperPerpLedger:
                 "prev_contracts": cur_cnt,
                 "new_contracts": new_cnt,
                 "fill_contract_price": round(fill_c_px, 4),
-                "fill_share_price": round(sh_px, 2),
+                "fill_share_price": round(fill_c_px / c_size, 2) if c_size > 0.0 else round(sh_px, 2),
                 "target_leverage": eff_lev,
                 "fee_usd": round(fee_usd, 4),
                 "realized_gross_delta_usd": round(realized_delta_gross, 4),
@@ -960,6 +1101,7 @@ class PaperPerpLedger:
                 share_price_usd=sh_px,
                 base_budget_usd=budget,
                 contract_size=c_size,
+                contract_price_usd=explicit_c_px if explicit_c_px > 0.0 else None,
             )
             return {
                 "ok": True,

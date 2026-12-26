@@ -20,6 +20,7 @@ import {
   PerpBlockMode,
   PerpPatternCategory,
   PerpPlaybookSnapshot,
+  PerpZigzagMode,
 } from '../types';
 import { CollapsibleBox } from './CollapsibleBox';
 
@@ -29,14 +30,17 @@ interface Props {
   onChangeTargetDate?: (nextDate: string) => void;
 }
 
-function categoryBadgeClasses(cat: PerpPatternCategory): string {
+function categoryBadgeClasses(cat: PerpPatternCategory, zigzagMode?: PerpZigzagMode): string {
   if (cat === 'TREND_HOLD') {
     return 'bg-emerald-100 text-emerald-950 border-emerald-400';
   }
   if (cat === 'BLOCK_INFLECTION') {
     return 'bg-amber-100 text-amber-950 border-amber-400';
   }
-  return 'bg-slate-200 text-slate-800 border-slate-400';
+  if (zigzagMode === 'NO_TRADE') {
+    return 'bg-slate-200 text-slate-800 border-slate-400';
+  }
+  return 'bg-indigo-100 text-indigo-950 border-indigo-400';
 }
 
 function positionBadgeClasses(sign: number): string {
@@ -70,11 +74,13 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
   const [confirmLive, setConfirmLive] = useState<boolean>(false);
   const [budgetInput, setBudgetInput] = useState<string>('100');
   const [blockMode, setBlockMode] = useState<PerpBlockMode>('TWO_WAY_FLIP');
+  const [zigzagMode, setZigzagMode] = useState<PerpZigzagMode>('WEEKLY_TREND_OPEN');
 
   const fetchPlaybook = useCallback(
     async (opts?: {
       dateOverride?: string;
       modeOverride?: PerpBlockMode;
+      zigzagOverride?: PerpZigzagMode;
       budgetOverride?: number;
       forceRefresh?: boolean;
     }) => {
@@ -85,11 +91,13 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
           profile_id: profileId,
           target_date: opts?.dateOverride ?? (targetDate || undefined),
           block_mode: opts?.modeOverride,
+          zigzag_mode: opts?.zigzagOverride,
           base_budget_usd: opts?.budgetOverride,
           force_refresh: opts?.forceRefresh,
         });
         setSnapshot(res);
         setBlockMode(res.block_mode);
+        setZigzagMode(res.zigzag_mode || res.playbook?.zigzag_mode || 'WEEKLY_TREND_OPEN');
         setBudgetInput(String(res.base_budget_usd));
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'خطا در دریافت پلی‌بوک هفتگی KXAMZNPERP');
@@ -116,6 +124,7 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
         profile_id: profileId,
         target_date: snapshot?.selected_date || targetDate || undefined,
         perp_block_mode: nextMode,
+        perp_zigzag_mode: zigzagMode,
         perp_base_budget_usd: Number.isFinite(parsedBudget) && parsedBudget >= 1 ? parsedBudget : undefined,
       });
       setSnapshot(res.snapshot);
@@ -126,6 +135,34 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'خطا در ذخیره مد پلی‌بوک');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSwitchZigzagMode = async (nextZigzagMode: PerpZigzagMode) => {
+    if (nextZigzagMode === zigzagMode || busyAction) return;
+    setZigzagMode(nextZigzagMode);
+    setBusyAction(true);
+    setErrorMsg(null);
+    setFeedbackMsg(null);
+    try {
+      const parsedBudget = Number(budgetInput);
+      const res = await api.savePerpConfig({
+        profile_id: profileId,
+        target_date: snapshot?.selected_date || targetDate || undefined,
+        perp_block_mode: blockMode,
+        perp_zigzag_mode: nextZigzagMode,
+        perp_base_budget_usd: Number.isFinite(parsedBudget) && parsedBudget >= 1 ? parsedBudget : undefined,
+      });
+      setSnapshot(res.snapshot);
+      setFeedbackMsg(
+        nextZigzagMode === 'WEEKLY_TREND_OPEN'
+          ? 'مد دسته ۳ (زیگزاگ روزانه ← ورود واحد با ترند هفتگی از اوپن هفته · ۳/۳=۲.۰x ، ۲/۳=۱.۰x) فعال و ذخیره شد.'
+          : 'مد دسته ۳ روی عدم معامله انتخابی (NO_TRADE · 0.0x) ذخیره شد.'
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'خطا در ذخیره مد دسته ۳ پلی‌بوک');
     } finally {
       setBusyAction(false);
     }
@@ -160,7 +197,7 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
     if (onChangeTargetDate) {
       onChangeTargetDate(dayDate);
     } else {
-      fetchPlaybook({ dateOverride: dayDate, modeOverride: blockMode });
+      fetchPlaybook({ dateOverride: dayDate, modeOverride: blockMode, zigzagOverride: zigzagMode });
     }
   };
 
@@ -184,6 +221,7 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
         mode: uiExecMode,
         confirm_live: uiExecMode === 'LIVE' ? confirmLive : false,
         block_mode: blockMode,
+        zigzag_mode: zigzagMode,
         base_budget_usd: effBudget,
         preserve_aligned_hold: true,
       });
@@ -224,6 +262,21 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
   const ledger = snapshot?.paper_ledger;
   const delta = snapshot?.delta_preview;
   const activeDay = pb?.active_day_plan;
+  const weeklySig = snapshot?.weekly_tie_signal;
+  const weeklyTrendDir = pb?.weekly_trend_dir || weeklySig?.predicted_dir || pb?.weekly_tie_dir || 'UP';
+  const weeklyVoteLabel = pb?.weekly_vote_ratio_label || weeklySig?.vote_ratio_label || '3/3';
+  const weeklyWinRate =
+    pb?.weekly_win_rate_pct !== undefined && pb?.weekly_win_rate_pct !== null
+      ? pb.weekly_win_rate_pct
+      : weeklySig?.win_rate_pct ?? null;
+  const weekOpenP0 =
+    snapshot?.week_open_p0 !== undefined && snapshot?.week_open_p0 !== null
+      ? snapshot.week_open_p0
+      : pb?.week_open_p0 ?? null;
+  const weekOpenContractP0 =
+    snapshot?.week_open_contract_p0 !== undefined && snapshot?.week_open_contract_p0 !== null
+      ? snapshot.week_open_contract_p0
+      : pb?.week_open_contract_p0 ?? null;
 
   const summaryPills = pb ? (
     <>
@@ -236,7 +289,10 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
       </span>
       <span
         data-testid="perp-category-pill"
-        className={`rounded border px-2 py-0.5 font-extrabold ${categoryBadgeClasses(pb.category)}`}
+        className={`rounded border px-2 py-0.5 font-extrabold ${categoryBadgeClasses(
+          pb.category,
+          pb.zigzag_mode || zigzagMode
+        )}`}
       >
         {pb.category}
       </span>
@@ -290,7 +346,7 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
       bodyClassName="p-3.5 border-t border-orange-200 bg-gradient-to-b from-orange-50/40 via-white to-slate-50/50"
     >
       <div data-testid="kxamznperp-playbook-panel" className="flex flex-col gap-3 text-xs">
-        {/* Top Controls Row: Week Switcher + Block Mode Switch + Base Margin Budget + Safe DRY-RUN / LIVE Toggle */}
+        {/* Top Controls Row: Quote + Category 2/3 Mode Switches + Base Margin Budget + Safe DRY-RUN / LIVE Toggle */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-stretch">
           {/* 1. Live KXAMZNPERP Quote Box */}
           <div className="lg:col-span-4 rounded-xl border border-orange-200 bg-white p-3 shadow-2xs flex flex-col justify-between gap-1.5">
@@ -345,12 +401,12 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* 2. Block Mode Switch (`TWO_WAY_FLIP` vs `ONE_WAY_WAIT`) + Week Selector */}
+          {/* 2. Category 2 Block Mode Switch + Category 3 Zigzag Weekly-Open Switch + Week Selector */}
           <div className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-3 shadow-2xs flex flex-col justify-between gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-extrabold text-slate-800 flex items-center gap-1.5">
                 <ArrowLeftRight className="h-3.5 w-3.5 text-indigo-600" />
-                <span>مد اجرایی پترن‌های دوفازی بلوکی (۳-۲):</span>
+                <span>مد اجرایی دسته ۲ (بلوکی ۳-۲) و دسته ۳ (زیگزاگ):</span>
               </span>
               {snapshot && snapshot.available_weeks.length > 0 && (
                 <select
@@ -379,13 +435,13 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
                 data-testid="perp-mode-two-way-flip"
                 disabled={busyAction}
                 onClick={() => handleSwitchBlockMode('TWO_WAY_FLIP')}
-                className={`rounded-lg border px-2.5 py-2 text-right transition ${
+                className={`rounded-lg border px-2.5 py-1.5 text-right transition ${
                   blockMode === 'TWO_WAY_FLIP'
                     ? 'bg-orange-600 text-white border-orange-700 font-extrabold shadow-2xs'
                     : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-300 font-bold'
                 }`}
               >
-                <div className="text-[11px]">دوطرفه بلوکی (Flip 2+3)</div>
+                <div className="text-[11px]">دسته ۲: دوطرفه بلوکی (Flip 2+3)</div>
                 <div
                   className={`text-[10px] mt-0.5 ${
                     blockMode === 'TWO_WAY_FLIP' ? 'text-orange-100' : 'text-slate-500'
@@ -400,13 +456,13 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
                 data-testid="perp-mode-one-way-wait"
                 disabled={busyAction}
                 onClick={() => handleSwitchBlockMode('ONE_WAY_WAIT')}
-                className={`rounded-lg border px-2.5 py-2 text-right transition ${
+                className={`rounded-lg border px-2.5 py-1.5 text-right transition ${
                   blockMode === 'ONE_WAY_WAIT'
                     ? 'bg-indigo-700 text-white border-indigo-800 font-extrabold shadow-2xs'
                     : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-300 font-bold'
                 }`}
               >
-                <div className="text-[11px]">تک‌جهته (صبر در پولبک)</div>
+                <div className="text-[11px]">دسته ۲: تک‌جهته (صبر در پولبک)</div>
                 <div
                   className={`text-[10px] mt-0.5 ${
                     blockMode === 'ONE_WAY_WAIT' ? 'text-indigo-100' : 'text-slate-500'
@@ -415,6 +471,41 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
                   روزهای مخالف 0.0x نقد ➔ ورود روی موج اصلی
                 </div>
               </button>
+            </div>
+
+            {/* Category 3 Switch: WEEKLY_TREND_OPEN (default active) vs NO_TRADE (optional) */}
+            <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1.5 border-t border-slate-100">
+              <span className="text-[10.5px] font-extrabold text-slate-700">
+                دسته ۳ (زیگزاگ روزانه ← ورود واحد با ترند هفتگی از اوپن هفته · ۳/۳=۲.۰x ، ۲/۳=۱.۰x):
+              </span>
+              <div className="inline-flex rounded-lg border border-slate-300 p-0.5 bg-slate-100">
+                <button
+                  type="button"
+                  data-testid="perp-zigzag-mode-weekly-open"
+                  disabled={busyAction}
+                  onClick={() => handleSwitchZigzagMode('WEEKLY_TREND_OPEN')}
+                  className={`px-2 py-0.5 rounded-md text-[10.5px] font-extrabold transition ${
+                    zigzagMode === 'WEEKLY_TREND_OPEN'
+                      ? 'bg-indigo-700 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  ترند هفتگی از اوپن (پیش‌فرض)
+                </button>
+                <button
+                  type="button"
+                  data-testid="perp-zigzag-mode-no-trade"
+                  disabled={busyAction}
+                  onClick={() => handleSwitchZigzagMode('NO_TRADE')}
+                  className={`px-2 py-0.5 rounded-md text-[10.5px] font-extrabold transition ${
+                    zigzagMode === 'NO_TRADE'
+                      ? 'bg-slate-700 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  عدم معامله (0.0x)
+                </button>
+              </div>
             </div>
           </div>
 
@@ -528,7 +619,8 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
                     <span
                       data-testid="perp-detected-category-badge"
                       className={`px-2.5 py-0.5 rounded-md border text-[11px] font-extrabold ${categoryBadgeClasses(
-                        pb.category
+                        pb.category,
+                        pb.zigzag_mode || zigzagMode
                       )}`}
                     >
                       {pb.category_label_fa}
@@ -543,6 +635,32 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
                     >
                       maj_dir: {pb.maj_dir} ({pb.up_days_count}U / {pb.down_days_count}D)
                     </span>
+                    <span
+                      data-testid="perp-weekly-trend-badge"
+                      className={`px-2 py-0.5 rounded border text-[11px] font-extrabold ${
+                        weeklyTrendDir === 'UP'
+                          ? 'bg-indigo-500/25 border-indigo-300/60 text-indigo-100'
+                          : 'bg-purple-500/25 border-purple-300/60 text-purple-100'
+                      }`}
+                    >
+                      ترند هفتگی: {weeklyTrendDir === 'UP' ? 'UP (لانگ)' : 'DOWN (شورت)'} · توافق{' '}
+                      <b className="font-mono" dir="ltr">
+                        {weeklyVoteLabel}
+                      </b>
+                      {weeklyWinRate !== null ? ` (${weeklyWinRate.toFixed(1)}%)` : ''}
+                    </span>
+                    {weekOpenP0 !== null && weekOpenP0 > 0 && (
+                      <span
+                        dir="ltr"
+                        data-testid="perp-week-open-p0-badge"
+                        className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-300/50 text-amber-200 font-mono text-[11px] font-extrabold"
+                      >
+                        P₀ Open: ${weekOpenP0.toFixed(2)}
+                        {weekOpenContractP0 !== null && weekOpenContractP0 > 0
+                          ? ` (Ctr $${weekOpenContractP0.toFixed(4)})`
+                          : ''}
+                      </span>
+                    )}
                     {pb.tie_broken_by_weekly && (
                       <span className="px-2 py-0.5 rounded bg-indigo-500/25 border border-indigo-300/40 text-indigo-200 text-[10px] font-bold">
                         گره‌گشایی تساوی ۲-۲ با سیگنال هفتگی ({pb.weekly_tie_dir})
@@ -557,6 +675,9 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 border border-emerald-400/50 px-2.5 py-0.5 font-extrabold text-emerald-200">
                   <Shield className="h-3.5 w-3.5" />
                   <span>استاپ‌لاس: صفر (ضدلیکوییدیشن با سقف سخت ≤ ۲.۵x در برابر ۴.۹x کالشی)</span>
+                </span>
+                <span className="text-[10px] text-slate-300 font-bold">
+                  قانون دسته ۳: زیگزاگ روزانه ← ورود واحد با ترند هفتگی از اوپن هفته (۳/۳=۲.۰x ، ۲/۳=۱.۰x)
                 </span>
                 {snapshot.holiday_skipped_dates.length > 0 && (
                   <span className="text-[10px] text-amber-300 font-mono">

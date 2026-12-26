@@ -2509,11 +2509,15 @@ def test_historical_2012_split_adjusted_amzn_weekly_settlement_and_parquet_auto_
 def test_kxamznperp_all_32_five_day_and_16_four_day_patterns_deterministic_playbook() -> None:
     """
     Exhaustively verify all 32 5-day patterns (2^5) and 16 4-day half-holiday patterns (2^4):
-      - Exact 32-pattern partition: 12 TREND_HOLD + 10 BLOCK_INFLECTION + 10 ZIGZAG_SKIP = 32
+      - Exact 32-pattern partition: 12 TREND_HOLD + 10 BLOCK_INFLECTION + 10 ZIGZAG_WEEKLY_OPEN = 32
       - Zero stop-loss (`stop_loss is None`) and hard leverage ceiling `0.0 <= target_leverage <= 2.50`
       - `DDUUU` in `TWO_WAY_FLIP` -> [-1.5, -1.5, +2.5, +2.0, +2.5] vs `ONE_WAY_WAIT` -> [0.0, 0.0, +2.5, +2.0, +2.5]
       - `DUUUD` isolated 1-day C -> [0.0, +2.5, +2.5, +2.5, 0.0] even in `TWO_WAY_FLIP`
-      - 4-day `UDUD` and `DUDU` -> `ZIGZAG_SKIP` (`NO_TRADE`, `0.0x` on all 4 days)
+      - Category 3 (`UDUDU`, `DUDUD`, ..., and 4D `UDUD`, `DUDU`, `UDDU`, `DUUD`):
+          * Default `WEEKLY_TREND_OPEN` holds a single fixed position across all trading days of the week
+            in `weekly_ens_ref3_aligned` direction from `week_open_p0` (`3/3 -> 2.0x`, `2/3 -> 1.0x`) with
+            zero mid-week rotation/exit.
+          * Optional `NO_TRADE` mode sets `0.0x` across all days of the week.
       - 4-day `DDUU` and `UUDD` -> `BLOCK_INFLECTION` with 2-2 tie broken by `weekly_tie_dir`
     """
     import itertools
@@ -2522,33 +2526,43 @@ def test_kxamznperp_all_32_five_day_and_16_four_day_patterns_deterministic_playb
         BLOCK_MODE_TWO_WAY_FLIP,
         CATEGORY_BLOCK_INFLECTION,
         CATEGORY_TREND_HOLD,
-        CATEGORY_ZIGZAG_SKIP,
+        CATEGORY_ZIGZAG_WEEKLY_OPEN,
+        ZIGZAG_MODE_NO_TRADE,
+        ZIGZAG_MODE_WEEKLY_TREND_OPEN,
         evaluate_pattern_code,
         generate_all_32_patterns_catalog,
     )
 
     for mode in (BLOCK_MODE_TWO_WAY_FLIP, BLOCK_MODE_ONE_WAY_WAIT):
-        cat32 = generate_all_32_patterns_catalog(block_mode=mode)
+        cat32 = generate_all_32_patterns_catalog(
+            block_mode=mode,
+            zigzag_mode=ZIGZAG_MODE_WEEKLY_TREND_OPEN,
+            weekly_tie_dir="UP",
+            weekly_agree_count=3,
+        )
         assert len(cat32) == 32
         by_cat: Dict[str, List[str]] = {
             CATEGORY_TREND_HOLD: [],
             CATEGORY_BLOCK_INFLECTION: [],
-            CATEGORY_ZIGZAG_SKIP: [],
+            CATEGORY_ZIGZAG_WEEKLY_OPEN: [],
         }
         for plan in cat32:
             assert plan["stop_loss"] is None
             assert plan["max_safe_leverage"] == 2.50
+            assert plan["zigzag_mode"] == ZIGZAG_MODE_WEEKLY_TREND_OPEN
             by_cat[plan["category"]].append(plan["pattern_code"])
             for dp in plan["days"]:
                 assert 0.0 <= dp["target_leverage"] <= 2.50
                 assert abs(dp["signed_leverage"]) <= 2.50
-                if plan["category"] == CATEGORY_ZIGZAG_SKIP:
-                    assert dp["target_leverage"] == 0.0
-                    assert dp["target_sign"] == 0
+                if plan["category"] == CATEGORY_ZIGZAG_WEEKLY_OPEN:
+                    assert dp["target_leverage"] == 2.0
+                    assert dp["target_sign"] == 1
+                    assert dp["signed_leverage"] == 2.0
+                    assert dp["action_tag"] == "HOLD_WEEKLY_TREND_OPEN"
 
         assert len(by_cat[CATEGORY_TREND_HOLD]) == 12
         assert len(by_cat[CATEGORY_BLOCK_INFLECTION]) == 10
-        assert len(by_cat[CATEGORY_ZIGZAG_SKIP]) == 10
+        assert len(by_cat[CATEGORY_ZIGZAG_WEEKLY_OPEN]) == 10
 
         assert set(by_cat[CATEGORY_BLOCK_INFLECTION]) == {
             "DDUUU",
@@ -2562,7 +2576,7 @@ def test_kxamznperp_all_32_five_day_and_16_four_day_patterns_deterministic_playb
             "UDDUU",
             "DUUDD",
         }
-        assert set(by_cat[CATEGORY_ZIGZAG_SKIP]) == {
+        assert set(by_cat[CATEGORY_ZIGZAG_WEEKLY_OPEN]) == {
             "UDUDU",
             "DUDUD",
             "UUDUD",
@@ -2611,7 +2625,31 @@ def test_kxamznperp_all_32_five_day_and_16_four_day_patterns_deterministic_playb
     assert duuud_flip["category"] == CATEGORY_BLOCK_INFLECTION
     assert [d["signed_leverage"] for d in duuud_flip["days"]] == [0.0, 2.5, 2.5, 2.5, 0.0]
 
-    # Verify all 16 4-day half-holiday patterns (including UDUD -> ZIGZAG_SKIP 0.0x and DDUU/UUDD -> BLOCK_INFLECTION)
+    # Verify Category 3 5-day & 4-day zigzag rules (3/3 -> 2.0x, 2/3 -> 1.0x, UP -> LONG, DOWN -> SHORT, plus optional NO_TRADE)
+    ududu_long_3of3 = evaluate_pattern_code(
+        "UDUDU",
+        weekly_tie_dir="UP",
+        weekly_agree_count=3,
+        week_open_p0=273.70,
+    )
+    assert ududu_long_3of3["category"] == CATEGORY_ZIGZAG_WEEKLY_OPEN
+    assert ududu_long_3of3["zigzag_mode"] == ZIGZAG_MODE_WEEKLY_TREND_OPEN
+    assert ududu_long_3of3["command"] == "WEEKLY_TREND_OPEN_UP_2.0X"
+    assert ududu_long_3of3["week_open_p0"] == 273.70
+    assert "زیگزاگ روزانه ← ورود واحد با ترند هفتگی از اوپن هفته (۳/۳=۲.۰x ، ۲/۳=۱.۰x)" in ududu_long_3of3["category_label_fa"]
+    assert [d["signed_leverage"] for d in ududu_long_3of3["days"]] == [2.0, 2.0, 2.0, 2.0, 2.0]
+
+    duduu_short_2of3 = evaluate_pattern_code(
+        "DUDUU",
+        weekly_tie_dir="DOWN",
+        weekly_agree_count=2,
+        week_open_p0=273.70,
+    )
+    assert duduu_short_2of3["category"] == CATEGORY_ZIGZAG_WEEKLY_OPEN
+    assert duduu_short_2of3["command"] == "WEEKLY_TREND_OPEN_DOWN_1.0X"
+    assert [d["signed_leverage"] for d in duduu_short_2of3["days"]] == [-1.0, -1.0, -1.0, -1.0, -1.0]
+
+    # Verify all 16 4-day half-holiday patterns
     for tup4 in itertools.product(("U", "D"), repeat=4):
         code4 = "".join(tup4)
         p4 = evaluate_pattern_code(code4, weekly_tie_dir="UP", block_mode=BLOCK_MODE_TWO_WAY_FLIP)
@@ -2620,10 +2658,25 @@ def test_kxamznperp_all_32_five_day_and_16_four_day_patterns_deterministic_playb
         for dp in p4["days"]:
             assert 0.0 <= dp["target_leverage"] <= 2.50
 
-    udud_4d = evaluate_pattern_code("UDUD", weekly_tie_dir="UP")
-    assert udud_4d["category"] == CATEGORY_ZIGZAG_SKIP
-    assert udud_4d["command"] == "NO_TRADE"
-    assert [d["signed_leverage"] for d in udud_4d["days"]] == [0.0, 0.0, 0.0, 0.0]
+    udud_4d_default = evaluate_pattern_code(
+        "UDUD",
+        weekly_tie_dir="UP",
+        weekly_agree_count=2,
+        week_open_p0=273.70,
+    )
+    assert udud_4d_default["category"] == CATEGORY_ZIGZAG_WEEKLY_OPEN
+    assert udud_4d_default["command"] == "WEEKLY_TREND_OPEN_UP_1.0X"
+    assert [d["signed_leverage"] for d in udud_4d_default["days"]] == [1.0, 1.0, 1.0, 1.0]
+
+    udud_4d_notrade = evaluate_pattern_code(
+        "UDUD",
+        weekly_tie_dir="UP",
+        weekly_agree_count=3,
+        zigzag_mode=ZIGZAG_MODE_NO_TRADE,
+    )
+    assert udud_4d_notrade["category"] == CATEGORY_ZIGZAG_WEEKLY_OPEN
+    assert udud_4d_notrade["command"] == "NO_TRADE"
+    assert [d["signed_leverage"] for d in udud_4d_notrade["days"]] == [0.0, 0.0, 0.0, 0.0]
 
     dduu_4d_up = evaluate_pattern_code("DDUU", weekly_tie_dir="UP", block_mode=BLOCK_MODE_TWO_WAY_FLIP)
     assert dduu_4d_up["category"] == CATEGORY_BLOCK_INFLECTION
@@ -2637,10 +2690,14 @@ def test_perp_simple_delta_rebalance_zero_division_guards_and_paper_ledger(tmp_p
     Verify:
       1) Complete division-by-zero & invalid-price guards (`0`, `-10`, `NaN`, `Inf`) return
          `SKIP_INVALID_PRICE` with `delta_contracts == 0.0` and zero exceptions.
-      2) Hard `<= 2.50x` leverage ceiling clamps any higher input (e.g. `4.9x` -> `2.5x`).
-      3) Consecutive aligned days hold position untouched with `$0.00` fee (`HOLD_ALIGNED`).
-      4) `PaperPerpLedger` tracks signed contracts, avg entry, unrealized & realized PnL with `0.02%`
-         Maker fee across open -> aligned hold -> two-way flip -> flat close.
+      2) Exact `0.02`-share `KXAMZNPERP` contract sizing math (no 50x discrepancy, no 1-tick drift):
+         For `$100` base budget and `2.0x` leverage (`$200` notional) at AMZN `$274.27`
+         (`contract_price_usd = $274.27 * 0.02 = $5.4854`), `target_contracts == 36.46`
+         (`0.7292` shares, `$200.00` notional, `$0.04` Maker fee at `0.02%`), NEVER `0.73`!
+      3) Hard `<= 2.50x` leverage ceiling clamps any higher input (e.g. `4.95x` -> `2.50x`).
+      4) Consecutive aligned days hold position untouched with `$0.00` fee (`HOLD_ALIGNED`),
+         and `PaperPerpLedger` tracks `0.02`-share contracts, avg entry, unrealized & realized PnL
+         accurately across open -> aligned hold -> two-way flip -> flat close.
     """
     from backend.perp_playbook import PaperPerpLedger, compute_perp_delta_rebalance
 
@@ -2658,7 +2715,44 @@ def test_perp_simple_delta_rebalance_zero_division_guards_and_paper_ledger(tmp_p
         assert res_bad["should_trade"] is False
         assert res_bad["delta_contracts"] == 0.0
 
-    # 2. Hard <= 2.5x clamp & exact 0.02-share contract sizing ($100 * 2.5x = $250 notional;
+    # 2. Exact 0.02-share contract sizing benchmark ($100 * 2.0x = $200 / $5.4854 = 36.46 contracts, NEVER 0.73!)
+    exact_002 = compute_perp_delta_rebalance(
+        target_sign=1,
+        base_budget_usd=100.0,
+        target_leverage=2.0,
+        share_price_usd=274.27,
+        current_contracts=0.0,
+        contract_size=0.02,
+        contract_price_usd=5.4854,
+        contract_step=0.01,
+    )
+    assert exact_002["ok"] is True
+    assert exact_002["contract_size"] == 0.02
+    assert exact_002["contract_price_usd"] == 5.4854
+    assert exact_002["target_contracts"] == 36.46
+    assert exact_002["target_shares_equiv"] == 0.7292
+    assert exact_002["target_notional_usd"] == 200.00
+    assert exact_002["order_side"] == "bid"
+    assert exact_002["order_count_str"] == "36.46"
+    assert exact_002["estimated_maker_fee_usd"] == 0.04  # $199.9977 * 0.0002 = $0.0400
+
+    # Also verify explicit 4-decimal contract_price_usd=5.4855 avoids 1-tick drift from rounded $274.28 share price
+    exact_tick = compute_perp_delta_rebalance(
+        target_sign=-1,
+        base_budget_usd=100.0,
+        target_leverage=2.0,
+        share_price_usd=274.28,
+        current_contracts=0.0,
+        contract_size=0.02,
+        contract_price_usd=5.4855,
+        contract_step=0.01,
+    )
+    assert exact_tick["contract_price_usd"] == 5.4855
+    assert exact_tick["target_contracts"] == -36.45
+    assert exact_tick["order_side"] == "ask"
+    assert exact_tick["order_count_str"] == "36.45"
+
+    # 3. Hard <= 2.5x clamp & exact 0.02-share contract sizing ($100 * 2.5x = $250 notional;
     #    at $250/share -> $5.0000/contract -> +50.00 contracts)
     clamped = compute_perp_delta_rebalance(
         target_sign=1,
@@ -2677,7 +2771,7 @@ def test_perp_simple_delta_rebalance_zero_division_guards_and_paper_ledger(tmp_p
     assert clamped["order_count_str"] == "50.00"
     assert clamped["estimated_maker_fee_usd"] == 0.05  # $250 * 0.0002 = $0.05
 
-    # 3. Persistent PaperPerpLedger lifecycle: SHORT -1.5x -> HOLD -> FLIP LONG +2.5x -> CLOSE 0.0x
+    # 4. Persistent PaperPerpLedger lifecycle: SHORT -1.5x -> HOLD -> FLIP LONG +2.5x -> CLOSE 0.0x
     ledger = PaperPerpLedger(tmp_path / "perp_ledger_test")
 
     # Day 1 (Mon of DDUUU): Open SHORT -1.5x ($150 notional @ $250/sh = $5.00/ctr -> -30.00 contracts, fee $0.03)
@@ -2694,6 +2788,7 @@ def test_perp_simple_delta_rebalance_zero_division_guards_and_paper_ledger(tmp_p
     assert d1["executed"] is True
     assert d1["action"] == "REBALANCE_ASK"
     assert d1["ledger"]["current_contracts"] == -30.00
+    assert d1["ledger"]["current_shares_equiv"] == -0.60
     assert d1["ledger"]["current_leverage"] == 1.50
     assert d1["ledger"]["total_fees_usd"] == 0.03
     assert str(d1["trade"]["client_order_id"]).startswith("afp-perp-dry-")
@@ -2713,7 +2808,7 @@ def test_perp_simple_delta_rebalance_zero_division_guards_and_paper_ledger(tmp_p
     assert d2["action"] == "HOLD_ALIGNED"
     assert d2["ledger"]["current_contracts"] == -30.00
     assert d2["ledger"]["total_fees_usd"] == 0.03  # Zero fee on consecutive hold!
-    # Unrealized profit on -30 contracts * ($4.80 - $5.00) = +$6.00
+    # Unrealized profit on -30 contracts * ($4.80 - $5.00) = +$6.00 (equivalent to -0.60 shares * -$10 = +$6.00!)
     assert d2["ledger"]["unrealized_pnl_usd"] == 6.00
 
     # Day 3 (Wed of DDUUU): Flip from SHORT -30.00 to LONG +2.5x @ $240/sh ($4.80/ctr -> floor(250/4.80, 0.01) = +52.08 ctrs)
@@ -2738,7 +2833,7 @@ def test_perp_simple_delta_rebalance_zero_division_guards_and_paper_ledger(tmp_p
     d4 = ledger.apply_paper_rebalance(
         target_date="2026-12-21",
         pattern_code="UDUDU",
-        category="ZIGZAG_SKIP",
+        category="ZIGZAG_WEEKLY_OPEN",
         target_sign=0,
         target_leverage=0.0,
         base_budget_usd=100.0,
@@ -2764,8 +2859,10 @@ def test_kxamznperp_margin_api_isolation_sentinel_sanitization_and_2026_12_28_ud
       3) `fetch_perp_account_state` and `cancel_perp_order` strictly isolate `KXAMZNPERP` + `afp-*`.
       4) End-to-end `/api/perp/playbook`, `/api/perp/config`, `/api/perp/rebalance`, `/api/perp/paper-reset`:
          - Week `2026-12-28 .. 2027-01-01` skips full holiday Friday `2027-01-01` (New Year's Day),
-           evaluates 4-day `UDUD` as `ZIGZAG_SKIP` (`0.0x` on all 4 days), and keeps `amzn.parquet`,
-           `priority_chains.json`, and `autopilot` startup defaults (`enabled=False`, `DRY_RUN`) untouched!
+           evaluates 4-day `UDUD` as `ZIGZAG_WEEKLY_OPEN` under default `WEEKLY_TREND_OPEN` (entering a single
+           fixed weekly position from `week_open_p0` across all 4 days with exact `0.02`-share contract count
+           and zero mid-week exit on Tuesday `2026-12-29`), supports optional `perp_zigzag_mode="NO_TRADE"`
+           (`0.0x`), and keeps `autopilot` startup defaults (`enabled=False`, `DRY_RUN`) untouched!
     """
     from backend.kalshi_client import build_v2_margin_perp_order_payload
 
@@ -2983,11 +3080,12 @@ def test_kxamznperp_margin_api_isolation_sentinel_sanitization_and_2026_12_28_ud
     wb.save(buf)
 
     with TestClient(app) as client:
-        # Safe startup defaults still strictly enabled=False and DRY_RUN
+        # Safe startup defaults still strictly enabled=False and DRY_RUN, with WEEKLY_TREND_OPEN active
         ap_init = client.get("/api/autopilot/status").json()["config"]
         assert ap_init["enabled"] is False
         assert ap_init["execution_mode"] == "DRY_RUN"
         assert ap_init["perp_block_mode"] == "TWO_WAY_FLIP"
+        assert ap_init["perp_zigzag_mode"] == "WEEKLY_TREND_OPEN"
         assert ap_init["perp_base_budget_usd"] == 100.0
 
         r_up = client.post(
@@ -3002,31 +3100,60 @@ def test_kxamznperp_margin_api_isolation_sentinel_sanitization_and_2026_12_28_ud
         )
         assert r_up.status_code == 200
 
-        # Query week 2026-12-28: Friday 2027-01-01 skipped, 4D pattern UDUD -> ZIGZAG_SKIP 0.0x!
+        # Query week 2026-12-28: Friday 2027-01-01 skipped, 4D pattern UDUD -> ZIGZAG_WEEKLY_OPEN (WEEKLY_TREND_OPEN)!
         r_pb = client.get("/api/perp/playbook?target_date=2026-12-28")
         assert r_pb.status_code == 200
         pb_json = r_pb.json()
         assert pb_json["ok"] is True
         assert pb_json["ticker"] == "KXAMZNPERP"
+        assert pb_json["zigzag_mode"] == "WEEKLY_TREND_OPEN"
+        assert pb_json["week_open_p0"] is not None and pb_json["week_open_p0"] > 200.0
         assert pb_json["holiday_skipped_dates"] == ["2027-01-01"]
         assert pb_json["playbook"]["trading_days_count"] == 4
         assert pb_json["playbook"]["pattern_code"] == "UDUD"
-        assert pb_json["playbook"]["category"] == "ZIGZAG_SKIP"
-        assert pb_json["playbook"]["command"] == "NO_TRADE"
-        assert [d["target_leverage"] for d in pb_json["playbook"]["days"]] == [0.0, 0.0, 0.0, 0.0]
+        assert pb_json["playbook"]["category"] == "ZIGZAG_WEEKLY_OPEN"
+        assert pb_json["playbook"]["command"].startswith("WEEKLY_TREND_OPEN_")
+        w_agree = pb_json["weekly_tie_signal"]["agree_count"]
+        expected_lev = 2.0 if w_agree >= 3 else 1.0
+        expected_sign = 1 if pb_json["weekly_tie_signal"]["predicted_dir"] == "UP" else -1
+        assert [d["target_leverage"] for d in pb_json["playbook"]["days"]] == [expected_lev] * 4
+        assert [d["target_sign"] for d in pb_json["playbook"]["days"]] == [expected_sign] * 4
+        # Exact 0.02-share contract math @ mark $5.4854 ($274.27/share): 36.46 contracts for 2.0x or 18.23 for 1.0x!
+        expected_abs_ctrs = 36.46 if expected_lev == 2.0 else 18.23
+        assert abs(pb_json["delta_preview"]["target_contracts"]) == expected_abs_ctrs
         # Sentinel ask 922337203685477.5807 sanitized to None while mark $5.4854 -> $274.27/share!
         assert pb_json["quote"]["best_ask_contract"] is None
         assert pb_json["quote"]["best_bid_contract"] == 5.4840
         assert pb_json["quote"]["share_price_usd"] == 274.27
 
-        # Rebalance on ZIGZAG_SKIP UDUD week in DRY_RUN places zero orders (0.00 contracts)
-        r_reb_skip = client.post(
+        # Rebalance on Day 1 (2026-12-28) opens the single fixed weekly position in DRY_RUN
+        r_reb_d1 = client.post(
             "/api/perp/rebalance",
             json={"target_date": "2026-12-28", "mode": "DRY_RUN"},
         )
-        assert r_reb_skip.status_code == 200
-        assert r_reb_skip.json()["executed"] is False
-        assert r_reb_skip.json()["snapshot"]["paper_ledger"]["current_contracts"] == 0.0
+        assert r_reb_d1.status_code == 200
+        assert r_reb_d1.json()["executed"] is True
+        assert abs(r_reb_d1.json()["snapshot"]["paper_ledger"]["current_contracts"]) == expected_abs_ctrs
+
+        # Rebalance on Day 2 (2026-12-29, opposite daily 'D' inside UDUD) holds untouched with $0 fee!
+        r_reb_d2 = client.post(
+            "/api/perp/rebalance",
+            json={"target_date": "2026-12-29", "mode": "DRY_RUN"},
+        )
+        assert r_reb_d2.status_code == 200
+        assert r_reb_d2.json()["executed"] is False
+        assert r_reb_d2.json()["action"] == "HOLD_ALIGNED"
+        assert abs(r_reb_d2.json()["snapshot"]["paper_ledger"]["current_contracts"]) == expected_abs_ctrs
+
+        # Optional switch of Category 3 to NO_TRADE sets 0.0x across all 4 days, and switching back restores WEEKLY_TREND_OPEN
+        r_cfg_nt = client.post(
+            "/api/perp/config",
+            json={"perp_zigzag_mode": "NO_TRADE", "target_date": "2026-12-28"},
+        )
+        assert r_cfg_nt.status_code == 200
+        assert r_cfg_nt.json()["config"]["perp_zigzag_mode"] == "NO_TRADE"
+        assert r_cfg_nt.json()["snapshot"]["playbook"]["command"] == "NO_TRADE"
+        assert [d["target_leverage"] for d in r_cfg_nt.json()["snapshot"]["playbook"]["days"]] == [0.0, 0.0, 0.0, 0.0]
 
         # LIVE rebalance without confirm_live=True is blocked with HTTP 401
         r_live_unconfirmed = client.post(
@@ -3035,13 +3162,18 @@ def test_kxamznperp_margin_api_isolation_sentinel_sanitization_and_2026_12_28_ud
         )
         assert r_live_unconfirmed.status_code == 401
 
-        # Update config mode & budget via /api/perp/config and reset paper ledger via /api/perp/paper-reset
+        # Restore WEEKLY_TREND_OPEN & update block_mode / budget via /api/perp/config and reset paper ledger
         r_cfg = client.post(
             "/api/perp/config",
-            json={"perp_block_mode": "ONE_WAY_WAIT", "perp_base_budget_usd": 150.0},
+            json={
+                "perp_block_mode": "ONE_WAY_WAIT",
+                "perp_zigzag_mode": "WEEKLY_TREND_OPEN",
+                "perp_base_budget_usd": 150.0,
+            },
         )
         assert r_cfg.status_code == 200
         assert r_cfg.json()["config"]["perp_block_mode"] == "ONE_WAY_WAIT"
+        assert r_cfg.json()["config"]["perp_zigzag_mode"] == "WEEKLY_TREND_OPEN"
         assert r_cfg.json()["config"]["perp_base_budget_usd"] == 150.0
         assert r_cfg.json()["config"]["enabled"] is False
 
@@ -3060,5 +3192,6 @@ def test_kxamznperp_margin_api_isolation_sentinel_sanitization_and_2026_12_28_ud
         assert fb_json["quote"]["api_reachable"] is False
         assert fb_json["quote"]["share_price_usd"] > 200.0
         assert fb_json["quote"]["price_source"] in ("EXCEL_PARQUET_P0", "YAHOO_SYNC_CLOSE")
+
 
 

@@ -676,6 +676,7 @@ class AutoPilotConfigRequest(BaseModel):
     gift_boost_atr: Optional[float] = None
     perp_enabled: Optional[bool] = None
     perp_block_mode: Optional[str] = None
+    perp_zigzag_mode: Optional[str] = None
     perp_base_budget_usd: Optional[float] = None
 
 
@@ -684,6 +685,7 @@ class PerpConfigUpdateRequest(BaseModel):
     target_date: Optional[str] = None
     perp_enabled: Optional[bool] = None
     perp_block_mode: Optional[str] = None
+    perp_zigzag_mode: Optional[str] = None
     perp_base_budget_usd: Optional[float] = None
     execution_mode: Optional[str] = None
 
@@ -694,6 +696,7 @@ class PerpRebalanceRequest(BaseModel):
     mode: Optional[str] = None  # 'DRY_RUN' | 'LIVE'
     confirm_live: bool = False
     block_mode: Optional[str] = None
+    zigzag_mode: Optional[str] = None
     base_budget_usd: Optional[float] = None
     preserve_aligned_hold: bool = True
     custom_share_price: Optional[float] = None
@@ -2171,6 +2174,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         profile_id: Optional[str] = Query(default=None),
         target_date: Optional[str] = Query(default=None),
         block_mode: Optional[str] = Query(default=None),
+        zigzag_mode: Optional[str] = Query(default=None),
         base_budget_usd: Optional[float] = Query(default=None),
         force_refresh: bool = Query(default=False),
     ) -> Dict[str, Any]:
@@ -2179,6 +2183,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 profile_id=profile_id,
                 target_date=target_date,
                 block_mode=block_mode,
+                zigzag_mode=zigzag_mode,
                 base_budget_usd=base_budget_usd,
                 force_refresh_quote=force_refresh,
             )
@@ -2191,7 +2196,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/perp/config")
     def api_perp_save_config(payload: PerpConfigUpdateRequest) -> Dict[str, Any]:
         updates: Dict[str, Any] = {}
-        for k in ("perp_enabled", "perp_block_mode", "perp_base_budget_usd", "execution_mode"):
+        for k in ("perp_enabled", "perp_block_mode", "perp_zigzag_mode", "perp_base_budget_usd", "execution_mode"):
             val = getattr(payload, k, None)
             if val is not None:
                 updates[k] = val
@@ -2201,6 +2206,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 profile_id=payload.profile_id,
                 target_date=payload.target_date,
                 block_mode=saved_cfg.get("perp_block_mode"),
+                zigzag_mode=saved_cfg.get("perp_zigzag_mode"),
                 base_budget_usd=saved_cfg.get("perp_base_budget_usd"),
                 force_refresh_quote=False,
             )
@@ -2222,6 +2228,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 mode=payload.mode,
                 confirm_live=payload.confirm_live,
                 block_mode=payload.block_mode,
+                zigzag_mode=payload.zigzag_mode,
                 base_budget_usd=payload.base_budget_usd,
                 preserve_aligned_hold=payload.preserve_aligned_hold,
                 custom_share_price=payload.custom_share_price,

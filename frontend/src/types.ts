@@ -1386,6 +1386,7 @@ export interface AutoPilotConfig {
   dual_pullback_v1_migrated?: boolean;
   perp_enabled?: boolean;
   perp_block_mode?: PerpBlockMode;
+  perp_zigzag_mode?: PerpZigzagMode;
   perp_base_budget_usd?: number;
 }
 
@@ -1706,7 +1707,12 @@ export interface DailyReportsResponse {
 
 // ---- KXAMZNPERP 32-Pattern Fixed Weekly Playbook & Simple Delta Rebalance Types ----
 export type PerpBlockMode = 'TWO_WAY_FLIP' | 'ONE_WAY_WAIT';
-export type PerpPatternCategory = 'TREND_HOLD' | 'BLOCK_INFLECTION' | 'ZIGZAG_SKIP';
+export type PerpZigzagMode = 'WEEKLY_TREND_OPEN' | 'NO_TRADE';
+export type PerpPatternCategory =
+  | 'TREND_HOLD'
+  | 'BLOCK_INFLECTION'
+  | 'ZIGZAG_WEEKLY_OPEN'
+  | 'ZIGZAG_SKIP';
 
 export interface PerpPlaybookDayItem {
   day_index: number;
@@ -1743,11 +1749,22 @@ export interface PerpPlaybookPlan {
   exchange_max_leverage?: number;
   block_mode: PerpBlockMode;
   block_mode_label_fa: string;
+  zigzag_mode?: PerpZigzagMode;
+  zigzag_mode_label_fa?: string;
   trading_days_count: number;
   up_days_count: number;
   down_days_count: number;
   tie_broken_by_weekly: boolean;
   weekly_tie_dir: 'UP' | 'DOWN';
+  weekly_trend_dir?: 'UP' | 'DOWN';
+  weekly_trend_sign?: -1 | 0 | 1;
+  weekly_agree_count?: number;
+  weekly_total_members?: number;
+  weekly_vote_ratio_label?: string;
+  weekly_win_rate_pct?: number | null;
+  weekly_zigzag_leverage?: number;
+  week_open_p0?: number | null;
+  week_open_contract_p0?: number | null;
   maj_dir: 'UP' | 'DOWN';
   maj_sign: -1 | 0 | 1;
   pattern_code: string;
@@ -1909,15 +1926,20 @@ export interface PerpPlaybookSnapshot {
   autopilot_enabled: boolean;
   perp_enabled: boolean;
   block_mode: PerpBlockMode;
+  zigzag_mode?: PerpZigzagMode;
   base_budget_usd: number;
   max_safe_leverage?: number;
   week_monday: string | null;
   week_friday: string | null;
   selected_date?: string | null;
   weekly_row_date: string | null;
+  week_open_p0?: number | null;
+  week_open_contract_p0?: number | null;
   weekly_tie_signal?: {
     chain_id: string;
     predicted_dir: 'UP' | 'DOWN';
+    agree_count?: number;
+    total_members?: number;
     vote_ratio_label?: string | null;
     win_rate_pct?: number | null;
   };

@@ -26,6 +26,7 @@ import {
   PerpPlaybookSnapshot,
   PerpPlaybookSnapshotResponse,
   PerpRebalanceResponse,
+  PerpZigzagMode,
   PriceSyncResponse,
   PriceSyncStatus,
   PriorityChain,
@@ -624,6 +625,7 @@ export const api = {
     profile_id?: string;
     target_date?: string;
     block_mode?: PerpBlockMode;
+    zigzag_mode?: PerpZigzagMode;
     base_budget_usd?: number;
     force_refresh?: boolean;
   }): Promise<PerpPlaybookSnapshotResponse> {
@@ -631,6 +633,7 @@ export const api = {
     if (params?.profile_id) qs.set('profile_id', params.profile_id);
     if (params?.target_date) qs.set('target_date', params.target_date);
     if (params?.block_mode) qs.set('block_mode', params.block_mode);
+    if (params?.zigzag_mode) qs.set('zigzag_mode', params.zigzag_mode);
     if (params?.base_budget_usd !== undefined) qs.set('base_budget_usd', String(params.base_budget_usd));
     if (params?.force_refresh) qs.set('force_refresh', 'true');
     const qStr = qs.toString();
@@ -642,6 +645,7 @@ export const api = {
     target_date?: string;
     perp_enabled?: boolean;
     perp_block_mode?: PerpBlockMode;
+    perp_zigzag_mode?: PerpZigzagMode;
     perp_base_budget_usd?: number;
     execution_mode?: AutoPilotExecutionMode;
   }): Promise<{
@@ -662,6 +666,7 @@ export const api = {
     mode?: AutoPilotExecutionMode;
     confirm_live?: boolean;
     block_mode?: PerpBlockMode;
+    zigzag_mode?: PerpZigzagMode;
     base_budget_usd?: number;
     preserve_aligned_hold?: boolean;
     custom_share_price?: number | null;

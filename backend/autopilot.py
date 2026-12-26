@@ -67,10 +67,13 @@ from .perp_playbook import (
     BLOCK_MODE_TWO_WAY_FLIP,
     PLAYBOOK_STRATEGY_ID,
     VALID_BLOCK_MODES,
+    VALID_ZIGZAG_MODES,
+    ZIGZAG_MODE_WEEKLY_TREND_OPEN,
     PaperPerpLedger,
     classify_weekly_pattern,
     compute_perp_delta_rebalance,
     normalize_block_mode,
+    normalize_zigzag_mode,
 )
 from .price_updater import is_us_cme_holiday_candidate
 from .smart_narrowing import SmartNarrowingEngine
@@ -166,6 +169,7 @@ DEFAULT_AUTOPILOT_CONFIG: Dict[str, Any] = {
     "dual_pullback_v1_migrated": True,
     "perp_enabled": True,
     "perp_block_mode": BLOCK_MODE_TWO_WAY_FLIP,
+    "perp_zigzag_mode": ZIGZAG_MODE_WEEKLY_TREND_OPEN,
     "perp_base_budget_usd": 100.0,
 }
 
@@ -576,6 +580,17 @@ class AutoPilotScheduler:
         else:
             perp_block_mode = BLOCK_MODE_TWO_WAY_FLIP
 
+        raw_zigzag_mode = candidate.get("perp_zigzag_mode")
+        if raw_zigzag_mode is not None and str(raw_zigzag_mode).strip() != "":
+            clean_zm = str(raw_zigzag_mode).strip().upper()
+            if clean_zm not in VALID_ZIGZAG_MODES:
+                raise ValueError(
+                    "مد دسته ۳ زیگزاگ پلی‌بوک پرپ (perp_zigzag_mode) باید 'WEEKLY_TREND_OPEN' یا 'NO_TRADE' باشد."
+                )
+            perp_zigzag_mode = clean_zm
+        else:
+            perp_zigzag_mode = ZIGZAG_MODE_WEEKLY_TREND_OPEN
+
         try:
             perp_base_budget = float(
                 candidate.get("perp_base_budget_usd")
@@ -634,6 +649,7 @@ class AutoPilotScheduler:
             "dual_pullback_v1_migrated": bool(candidate.get("dual_pullback_v1_migrated", True)),
             "perp_enabled": bool(candidate.get("perp_enabled", True)),
             "perp_block_mode": perp_block_mode,
+            "perp_zigzag_mode": perp_zigzag_mode,
             "perp_base_budget_usd": round(perp_base_budget, 2),
         }
 
@@ -5185,17 +5201,20 @@ class AutoPilotScheduler:
         profile_id: Optional[str] = None,
         target_date: Optional[str] = None,
         block_mode: Optional[str] = None,
+        zigzag_mode: Optional[str] = None,
         base_budget_usd: Optional[float] = None,
         force_refresh_quote: bool = False,
     ) -> Dict[str, Any]:
         """
         Evaluate the active week's Monday..Friday daily `ens_ref3_aligned` signals (and `weekly_ens_ref3_aligned`
-        tie-breaker), classify into the deterministic 32-Pattern Fixed Weekly Playbook (zero stop-loss, hard
-        leverage ceiling `<= 2.5x`), fetch live `KXAMZNPERP` Margin quote with graceful fallback, and compute
-        the Simple Delta Rebalance preview.
+        weekly trend & tie-breaker), classify into the deterministic 32-Pattern Fixed Weekly Playbook (zero stop-loss,
+        hard leverage ceiling `<= 2.5x`, Category 3 `WEEKLY_TREND_OPEN` default holding a single fixed weekly position
+        from Week Open `P0` with `3/3=2.0x` and `2/3=1.0x`), fetch live `KXAMZNPERP` Margin quote with graceful
+        fallback, and compute the `0.02`-share Simple Delta Rebalance preview.
         """
         cfg = self.get_config()
         eff_mode = normalize_block_mode(block_mode or cfg.get("perp_block_mode"))
+        eff_zigzag_mode = normalize_zigzag_mode(zigzag_mode or cfg.get("perp_zigzag_mode"))
         raw_bud = base_budget_usd if base_budget_usd is not None else cfg.get("perp_base_budget_usd", 100.0)
         try:
             eff_budget = round(max(1.0, float(raw_bud)), 2)
@@ -5210,12 +5229,18 @@ class AutoPilotScheduler:
             quote_empty = self.kalshi_manager.fetch_perp_market_snapshot(force_refresh=force_refresh_quote)
             sh_empty = float(quote_empty.get("share_price_usd") or 0.0)
             c_size_empty = float(quote_empty.get("contract_size") or PERP_DEFAULT_CONTRACT_SIZE)
+            c_px_empty = float(quote_empty.get("contract_mark_price") or 0.0)
             paper_empty = self.perp_ledger.snapshot_with_mark(
                 share_price_usd=sh_empty,
                 base_budget_usd=eff_budget,
                 contract_size=c_size_empty,
+                contract_price_usd=c_px_empty if c_px_empty > 0.0 else None,
             )
-            pb_empty = classify_weekly_pattern([], block_mode=eff_mode)
+            pb_empty = classify_weekly_pattern(
+                [],
+                block_mode=eff_mode,
+                zigzag_mode=eff_zigzag_mode,
+            )
             return {
                 "has_dataset": False,
                 "strategy_id": PLAYBOOK_STRATEGY_ID,
@@ -5225,10 +5250,13 @@ class AutoPilotScheduler:
                 "autopilot_enabled": bool(cfg.get("enabled", False)),
                 "perp_enabled": bool(cfg.get("perp_enabled", True)),
                 "block_mode": eff_mode,
+                "zigzag_mode": eff_zigzag_mode,
                 "base_budget_usd": eff_budget,
                 "week_monday": None,
                 "week_friday": None,
                 "weekly_row_date": None,
+                "week_open_p0": None,
+                "week_open_contract_p0": None,
                 "holiday_skipped_dates": [],
                 "available_weeks": [],
                 "playbook": pb_empty,
@@ -5242,6 +5270,7 @@ class AutoPilotScheduler:
                     share_price_usd=sh_empty,
                     current_contracts=float(paper_empty.get("current_contracts") or 0.0),
                     contract_size=c_size_empty,
+                    contract_price_usd=c_px_empty if c_px_empty > 0.0 else None,
                     contract_step=float(quote_empty.get("minimum_quantity") or PERP_DEFAULT_MIN_QTY),
                 ),
             }
@@ -5250,10 +5279,16 @@ class AutoPilotScheduler:
         all_daily: List[Dict[str, Any]] = list(audit.get("dates") or [])
         if not all_daily:
             quote_empty = self.kalshi_manager.fetch_perp_market_snapshot(force_refresh=force_refresh_quote)
-            pb_empty = classify_weekly_pattern([], block_mode=eff_mode)
+            c_px_empty = float(quote_empty.get("contract_mark_price") or 0.0)
+            pb_empty = classify_weekly_pattern(
+                [],
+                block_mode=eff_mode,
+                zigzag_mode=eff_zigzag_mode,
+            )
             paper_empty = self.perp_ledger.snapshot_with_mark(
                 share_price_usd=float(quote_empty.get("share_price_usd") or 0.0),
                 base_budget_usd=eff_budget,
+                contract_price_usd=c_px_empty if c_px_empty > 0.0 else None,
             )
             return {
                 "has_dataset": False,
@@ -5264,10 +5299,13 @@ class AutoPilotScheduler:
                 "autopilot_enabled": bool(cfg.get("enabled", False)),
                 "perp_enabled": bool(cfg.get("perp_enabled", True)),
                 "block_mode": eff_mode,
+                "zigzag_mode": eff_zigzag_mode,
                 "base_budget_usd": eff_budget,
                 "week_monday": None,
                 "week_friday": None,
                 "weekly_row_date": None,
+                "week_open_p0": None,
+                "week_open_contract_p0": None,
                 "holiday_skipped_dates": [],
                 "available_weeks": [],
                 "playbook": pb_empty,
@@ -5280,6 +5318,7 @@ class AutoPilotScheduler:
                     target_leverage=0.0,
                     share_price_usd=float(quote_empty.get("share_price_usd") or 0.0),
                     current_contracts=0.0,
+                    contract_price_usd=c_px_empty if c_px_empty > 0.0 else None,
                 ),
             }
 
@@ -5338,7 +5377,8 @@ class AutoPilotScheduler:
 
         day_signals: List[Dict[str, Any]] = []
         candidate_p0 = 0.0
-        for r in week_trading_rows:
+        week_open_p0 = 0.0
+        for idx_day, r in enumerate(week_trading_rows):
             d_str = str(r["date"])
             d_res = self.smart_engine.run_auto_for_target(
                 profile_id=prof["id"],
@@ -5358,6 +5398,12 @@ class AutoPilotScheduler:
             p0_v = float(kt.get("base_price") or 0.0)
             if p0_v > 0.0:
                 candidate_p0 = p0_v
+            if idx_day == 0:
+                day0_open = float(kt.get("actual_open_price") or 0.0)
+                if day0_open > 0.0:
+                    week_open_p0 = round(day0_open, PRICE_DECIMALS)
+                elif p0_v > 0.0:
+                    week_open_p0 = round(p0_v, PRICE_DECIMALS)
             day_signals.append(
                 {
                     "date": d_str,
@@ -5375,7 +5421,9 @@ class AutoPilotScheduler:
         weekly_tie_dir = "UP"
         weekly_row_date: Optional[str] = None
         weekly_win_rate_pct: Optional[float] = None
-        weekly_vote_ratio: Optional[str] = None
+        weekly_agree_count = 3
+        weekly_total_members = 3
+        weekly_vote_ratio: Optional[str] = "3/3"
         try:
             wk_target_hint = week_trading_rows[-1]["date"]
             for wk_item in audit.get("weekly_dates") or []:
@@ -5400,8 +5448,15 @@ class AutoPilotScheduler:
             weekly_row_date = str(w_res.get("target_date") or wk_target_hint)
             weekly_win_rate_pct = round(float(w_res.get("win_rate_pct") or 50.0), 2)
             w_ens = w_res.get("ensemble") or {}
-            if w_ens.get("agree_count") is not None and w_ens.get("total_members") is not None:
-                weekly_vote_ratio = f"{int(w_ens['agree_count'])}/{int(w_ens['total_members'])}"
+            if w_ens.get("agree_count") is not None:
+                weekly_agree_count = int(w_ens["agree_count"])
+            if w_ens.get("total_members") is not None:
+                weekly_total_members = int(w_ens["total_members"])
+            weekly_vote_ratio = f"{weekly_agree_count}/{weekly_total_members}"
+            w_kt = w_res.get("kalshi_targets") or {}
+            w_open_px = float(w_kt.get("actual_open_price") or w_kt.get("base_price") or 0.0)
+            if week_open_p0 <= 0.0 and w_open_px > 0.0:
+                week_open_p0 = round(w_open_px, PRICE_DECIMALS)
         except Exception:
             weekly_tie_dir = "UP"
 
@@ -5415,14 +5470,24 @@ class AutoPilotScheduler:
             )
             selected_day_for_plan = first_pend_in_wk or day_signals[-1]["date"]
 
+        fb_share, fb_src = self._resolve_fallback_amzn_share_price(prof["id"], pq_path, candidate_p0)
+        if week_open_p0 <= 0.0 and fb_share > 0.0:
+            week_open_p0 = round(fb_share, PRICE_DECIMALS)
+
+        clean_week_open_p0 = round(week_open_p0, PRICE_DECIMALS) if week_open_p0 > 0.0 else None
+
         playbook = classify_weekly_pattern(
             day_signals,
             weekly_tie_dir=weekly_tie_dir,
+            weekly_agree_count=weekly_agree_count,
+            weekly_total_members=weekly_total_members,
+            weekly_win_rate_pct=weekly_win_rate_pct,
+            week_open_p0=clean_week_open_p0,
             block_mode=eff_mode,
+            zigzag_mode=eff_zigzag_mode,
             selected_date=selected_day_for_plan,
         )
 
-        fb_share, fb_src = self._resolve_fallback_amzn_share_price(prof["id"], pq_path, candidate_p0)
         quote = self.kalshi_manager.fetch_perp_market_snapshot(
             fallback_share_price=fb_share,
             fallback_source=fb_src,
@@ -5432,6 +5497,18 @@ class AutoPilotScheduler:
         sh_px = float(quote.get("share_price_usd") or fb_share or 0.0)
         c_size = float(quote.get("contract_size") or PERP_DEFAULT_CONTRACT_SIZE)
         c_step = float(quote.get("minimum_quantity") or PERP_DEFAULT_MIN_QTY)
+        raw_quote_c_px = float(quote.get("contract_mark_price") or 0.0)
+        eff_c_px = (
+            raw_quote_c_px
+            if raw_quote_c_px > 0.0
+            else (round(sh_px * c_size, 6) if (sh_px > 0.0 and c_size > 0.0) else 0.0)
+        )
+        clean_week_open_contract_p0 = (
+            round(clean_week_open_p0 * c_size, 4)
+            if (clean_week_open_p0 is not None and c_size > 0.0)
+            else None
+        )
+        playbook["week_open_contract_p0"] = clean_week_open_contract_p0
 
         for dp in playbook.get("days") or []:
             d_calc = compute_perp_delta_rebalance(
@@ -5441,6 +5518,7 @@ class AutoPilotScheduler:
                 share_price_usd=sh_px,
                 current_contracts=0.0,
                 contract_size=c_size,
+                contract_price_usd=eff_c_px if eff_c_px > 0.0 else None,
                 contract_step=c_step,
             )
             dp["target_contracts"] = d_calc["target_contracts"]
@@ -5454,6 +5532,7 @@ class AutoPilotScheduler:
             share_price_usd=sh_px,
             base_budget_usd=eff_budget,
             contract_size=c_size,
+            contract_price_usd=eff_c_px if eff_c_px > 0.0 else None,
         )
         live_acct = self.kalshi_manager.fetch_perp_account_state()
 
@@ -5470,6 +5549,7 @@ class AutoPilotScheduler:
             share_price_usd=sh_px,
             current_contracts=active_cur_contracts,
             contract_size=c_size,
+            contract_price_usd=eff_c_px if eff_c_px > 0.0 else None,
             contract_step=c_step,
         )
 
@@ -5510,15 +5590,20 @@ class AutoPilotScheduler:
             "autopilot_enabled": bool(cfg.get("enabled", False)),
             "perp_enabled": bool(cfg.get("perp_enabled", True)),
             "block_mode": eff_mode,
+            "zigzag_mode": eff_zigzag_mode,
             "base_budget_usd": eff_budget,
             "max_safe_leverage": PERP_MAX_SAFE_LEVERAGE,
             "week_monday": cur_mon_s,
             "week_friday": (target_monday + datetime.timedelta(days=4)).isoformat(),
             "selected_date": selected_day_for_plan,
             "weekly_row_date": weekly_row_date,
+            "week_open_p0": clean_week_open_p0,
+            "week_open_contract_p0": clean_week_open_contract_p0,
             "weekly_tie_signal": {
                 "chain_id": "weekly_ens_ref3_aligned",
                 "predicted_dir": weekly_tie_dir,
+                "agree_count": weekly_agree_count,
+                "total_members": weekly_total_members,
                 "vote_ratio_label": weekly_vote_ratio,
                 "win_rate_pct": weekly_win_rate_pct,
             },
@@ -5539,6 +5624,7 @@ class AutoPilotScheduler:
         mode: Optional[str] = None,
         confirm_live: bool = False,
         block_mode: Optional[str] = None,
+        zigzag_mode: Optional[str] = None,
         base_budget_usd: Optional[float] = None,
         preserve_aligned_hold: bool = True,
         custom_share_price: Optional[float] = None,
@@ -5546,7 +5632,8 @@ class AutoPilotScheduler:
         """
         Execute a single Simple Delta Rebalance step (`delta = target_contracts - current_contracts`)
         for `KXAMZNPERP` in either `DRY_RUN` (paper ledger with `0.02%` Maker fee) or `LIVE`
-        (Kalshi Margin API Maker-First `post_only=True` with safe bounded limit fallback).
+        (Kalshi Margin API Maker-First `post_only=True` with safe bounded limit fallback),
+        dividing target dollar notional strictly by the `0.02`-share contract dollar price.
         """
         with self._cycle_thread_lock:
             cfg = self.get_config()
@@ -5558,6 +5645,7 @@ class AutoPilotScheduler:
                 profile_id=profile_id,
                 target_date=target_date,
                 block_mode=block_mode,
+                zigzag_mode=zigzag_mode,
                 base_budget_usd=base_budget_usd,
                 force_refresh_quote=(eff_exec_mode == "LIVE"),
             )
@@ -5573,10 +5661,17 @@ class AutoPilotScheduler:
 
             if custom_share_price is not None and float(custom_share_price) > 0.0:
                 sh_px = round(float(custom_share_price), 4)
+                eff_c_px = round(sh_px * c_size, 6)
                 quote["share_price_usd"] = round(sh_px, 2)
-                quote["contract_mark_price"] = round(sh_px * c_size, 4)
+                quote["contract_mark_price"] = round(eff_c_px, 4)
             else:
                 sh_px = float(quote.get("share_price_usd") or 0.0)
+                raw_q_c_px = float(quote.get("contract_mark_price") or 0.0)
+                eff_c_px = (
+                    raw_q_c_px
+                    if raw_q_c_px > 0.0
+                    else (round(sh_px * c_size, 6) if (sh_px > 0.0 and c_size > 0.0) else 0.0)
+                )
 
             if eff_exec_mode == "DRY_RUN":
                 res = self.perp_ledger.apply_paper_rebalance(
@@ -5588,6 +5683,7 @@ class AutoPilotScheduler:
                     base_budget_usd=eff_budget,
                     share_price_usd=sh_px,
                     contract_size=c_size,
+                    contract_price_usd=eff_c_px if eff_c_px > 0.0 else None,
                     contract_step=c_step,
                     preserve_aligned_hold=preserve_aligned_hold,
                 )
@@ -5602,6 +5698,7 @@ class AutoPilotScheduler:
                     profile_id=profile_id,
                     target_date=str(active_day["date"]),
                     block_mode=snap["block_mode"],
+                    zigzag_mode=snap["zigzag_mode"],
                     base_budget_usd=eff_budget,
                     force_refresh_quote=False,
                 )
@@ -5646,6 +5743,7 @@ class AutoPilotScheduler:
                 share_price_usd=sh_px,
                 current_contracts=cur_live_contracts,
                 contract_size=c_size,
+                contract_price_usd=eff_c_px if eff_c_px > 0.0 else None,
                 contract_step=c_step,
             )
 
@@ -5654,6 +5752,7 @@ class AutoPilotScheduler:
                     profile_id=profile_id,
                     target_date=str(active_day["date"]),
                     block_mode=snap["block_mode"],
+                    zigzag_mode=snap["zigzag_mode"],
                     base_budget_usd=eff_budget,
                     force_refresh_quote=False,
                 )
@@ -5689,6 +5788,7 @@ class AutoPilotScheduler:
                 profile_id=profile_id,
                 target_date=str(active_day["date"]),
                 block_mode=snap["block_mode"],
+                zigzag_mode=snap["zigzag_mode"],
                 base_budget_usd=eff_budget,
                 force_refresh_quote=True,
             )
