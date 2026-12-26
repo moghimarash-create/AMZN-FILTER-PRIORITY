@@ -773,7 +773,8 @@ export const App: React.FC = () => {
                 <p className="text-xs text-slate-300 leading-relaxed">
                   برای فعال‌سازی قیف اولویت ۹۴ ستونی، تابلوی شبیه‌ساز و استرایک‌های کالشی و بک‌تست Walk-Forward آمازون، فایل اکسل آمازون (
                   <span dir="ltr" className="font-mono text-orange-200">.xlsx / .csv</span> · بازه معتبر قیمت{' '}
-                  <span dir="ltr" className="font-mono text-orange-200">$60..$1000</span>) را بارگذاری کنید یا از تنظیمات پروفایل شیت گوگل آمازون را متصل نمایید.
+                  <span dir="ltr" className="font-mono text-orange-200">$5..$1000</span> با سقف دیتاست{' '}
+                  <span dir="ltr" className="font-mono text-orange-200">$100..$1000</span>) را بارگذاری کنید یا از تنظیمات پروفایل شیت گوگل آمازون را متصل نمایید.
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">

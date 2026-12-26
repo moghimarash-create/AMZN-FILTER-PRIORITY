@@ -21,9 +21,11 @@ from backend.asset_config import (
     DEFAULT_LIVE_IMPLIED_MOVE_USD,
     EXPORT_XLSX_FILENAME,
     MAX_ATR_14D_USD,
+    MAX_DATASET_MAX_PRICE_USD,
     MAX_LIVE_IMPLIED_MOVE_USD,
     MAX_VALID_PRICE_USD,
     MIN_ATR_14D_USD,
+    MIN_DATASET_MAX_PRICE_USD,
     MIN_LIVE_IMPLIED_MOVE_USD,
     MIN_VALID_PRICE_USD,
     PRICE_DECIMALS,
@@ -166,19 +168,23 @@ def test_asset_config_and_series_isolation_guards() -> None:
     assert PRICE_DECIMALS == 2
     assert STRIKE_STEP_USD == 1.00
     assert WEEKLY_STRIKE_STEP_USD == 2.50
-    assert MIN_VALID_PRICE_USD == 60.0
+    assert MIN_VALID_PRICE_USD == 5.0
     assert MAX_VALID_PRICE_USD == 1000.0
+    assert MIN_DATASET_MAX_PRICE_USD == 100.0
+    assert MAX_DATASET_MAX_PRICE_USD == 1000.0
     assert DEFAULT_GOOGLE_SHEET_URL == ""
     assert EXPORT_XLSX_FILENAME == "amzn_filter_priority_export.xlsx"
     assert CLIENT_ORDER_ID_PREFIX == "afp"
     assert round_asset_price(273.2456) == 273.25
 
-    # AMZN price bounds [60.00, 1000.00] — auto-rejects Silver (~$30-$45) and Gold (~$2650)
+    # AMZN single-row price bounds [5.00, 1000.00] cover 2012+ 20-for-1 split-adjusted prices ($8.655 .. $284.02+)
+    assert validate_amzn_price(8.655) == 8.65
+    assert validate_amzn_price(58.4735) == 58.47
     assert validate_amzn_price(273.246) == 273.25
-    assert validate_amzn_price(MIN_VALID_PRICE_USD) == 60.00
+    assert validate_amzn_price(MIN_VALID_PRICE_USD) == 5.00
     assert validate_amzn_price(MAX_VALID_PRICE_USD) == 1000.00
-    assert validate_amzn_price(41.25) is None     # Silver price scale rejected!
-    assert validate_amzn_price(59.99) is None     # Below $60 rejected!
+    assert validate_amzn_price(4.99) is None      # Below $5.00 rejected!
+    assert validate_amzn_price(0.50) is None      # Penny scale rejected!
     assert validate_amzn_price(1000.01) is None   # Above $1000 rejected!
     assert validate_amzn_price(2650.00) is None   # Gold price scale rejected!
 
@@ -2270,3 +2276,232 @@ def test_weekly_100_vs_daily_50_autopilot_budgets_and_risk_caps(tmp_path: Path, 
         )
         assert exec_d["legs_executed"] == 2
         assert all(str(r["order"]["client_order_id"]).startswith("afp-") for r in exec_d["results"])
+
+
+def test_historical_2012_split_adjusted_amzn_weekly_settlement_and_parquet_auto_repair(tmp_path: Path) -> None:
+    """
+    Verify:
+      1) Uploading Silver (~$35/oz, max < $100) and Gold (~$2650/oz, max > $1000) datasets are BOTH
+         rejected with HTTP 400 under the dataset-level max-price guard [100.0, 1000.0].
+      2) Uploading a multi-year 2012..2027 AMZN dataset with 20-for-1 split-adjusted 2012 prices
+         ($8.655 .. $11.3425 in 2012-01-06 and 2012-04-27) alongside 2026 prices ($268.50 .. $273.70)
+         and future 2027-01-01 PENDING rows succeeds (HTTP 200), marks all 2012 & 2026 WEEKLY rows
+         as settled (UP/DOWN), and places `weekly_first_pending_date` on `2027-01-01`.
+      3) If an existing `/app/data/datasets/amzn.parquet` was previously written under the old $60 floor
+         (preserving `s89`/`s90` strings for 2012 while leaving `n89`/`n90` NULL and 2012 WEEKLY rows
+         marked `PENDING`), booting `create_app` auto-repairs the Parquet file in place from `s01..s94`
+         without any manual re-upload so 2012 weeks become settled and `weekly_first_pending_date == "2027-01-01"`.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    def _mk_daily_row(
+        day_full: str,
+        iso_date: str,
+        day_short: str,
+        row_idx: int,
+        open_s: str = "",
+        close_s: str = "",
+        chg_s: str = "",
+        ret_s: str = "",
+        act_dir: str = "PENDING",
+    ) -> List[str]:
+        r = [""] * 94
+        r[0] = day_full
+        r[1] = iso_date
+        r[2] = chg_s if act_dir in ("UP", "DOWN") else ""
+        r[4], r[5], r[6], r[7] = "2", "1", "2", "1"
+        r[9], r[10], r[11], r[12] = "3 FIRE", "4 AIR", "3 WATER", "2 EARTH"
+        r[14], r[15], r[16], r[17] = "4 FIRE", "3 AIR", "2 WATER", "5 EARTH"
+        r[18] = "0100"
+        r[19] = str(row_idx)
+        r[20] = iso_date
+        r[21] = day_short
+        r[22] = "YES"
+        r[23] = "Jupiter"
+        r[24] = "Sun"
+        r[25] = "FIRE"
+        r[26] = "POS"
+        r[27] = "1"
+        for idx in range(28, 87):
+            spec = COLUMNS_94[idx]
+            r[idx] = "3" if spec.has_numeric else "REGIME_A"
+        r[87] = "92.5"
+        r[88] = open_s
+        r[89] = close_s
+        r[90] = chg_s
+        r[91] = ret_s
+        r[92] = act_dir
+        r[93] = act_dir if act_dir in ("UP", "DOWN") else "PENDING"
+        return r
+
+    def _mk_weekly_stub(iso_end: str) -> List[str]:
+        w = [""] * 94
+        w[0] = "WEEKLY"
+        w[1] = iso_end
+        w[18] = "0100"
+        w[20] = iso_end
+        w[21] = "WEEKLY"
+        return w
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "AMZN_2012_2027"
+    ws.append([c.name for c in COLUMNS_94])
+
+    # Week 1: Jan 2012 (4D post-New-Year holiday week 2012-01-03 .. 2012-01-06, prices $8.655 .. $9.1305)
+    ws.append(_mk_daily_row("TUESDAY", "2012-01-03", "Tue", 1, "8.655", "8.9515", "0.2965", "3.4258", "UP"))
+    ws.append(_mk_daily_row("WEDNESDAY", "2012-01-04", "Wed", 2, "8.9515", "8.8755", "-0.076", "-0.849", "DOWN"))
+    ws.append(_mk_daily_row("THURSDAY", "2012-01-05", "Thu", 3, "8.8755", "8.8805", "0.005", "0.0563", "UP"))
+    ws.append(_mk_daily_row("FRIDAY", "2012-01-06", "Fri", 4, "8.8805", "9.1305", "0.25", "2.8152", "UP"))
+    ws.append(_mk_weekly_stub("2012-01-06"))
+
+    # Week 2: Apr 2012 (2012-04-23 .. 2012-04-27, prices $9.52 .. $11.3425)
+    ws.append(_mk_daily_row("MONDAY", "2012-04-23", "Mon", 5, "9.52", "9.44", "-0.08", "-0.8403", "DOWN"))
+    ws.append(_mk_daily_row("TUESDAY", "2012-04-24", "Tue", 6, "9.44", "9.55", "0.11", "1.1653", "UP"))
+    ws.append(_mk_daily_row("WEDNESDAY", "2012-04-25", "Wed", 7, "9.55", "9.72", "0.17", "1.7801", "UP"))
+    ws.append(_mk_daily_row("THURSDAY", "2012-04-26", "Thu", 8, "9.72", "9.7995", "0.0795", "0.8179", "UP"))
+    ws.append(_mk_daily_row("FRIDAY", "2012-04-27", "Fri", 9, "9.7995", "11.3425", "1.543", "15.7457", "UP"))
+    ws.append(_mk_weekly_stub("2012-04-27"))
+
+    # Week 3: Dec 2026 settled Christmas week (4D 2026-12-21 .. 2026-12-24, prices $264.67 .. $273.70)
+    ws.append(_mk_daily_row("MONDAY", "2026-12-21", "Mon", 10, "264.67", "268.50", "3.83", "1.4471", "UP"))
+    ws.append(_mk_daily_row("TUESDAY", "2026-12-22", "Tue", 11, "268.50", "271.00", "2.50", "0.9311", "UP"))
+    ws.append(_mk_daily_row("WEDNESDAY", "2026-12-23", "Wed", 12, "271.00", "273.20", "2.20", "0.8118", "UP"))
+    ws.append(_mk_daily_row("THURSDAY", "2026-12-24", "Thu", 13, "273.20", "273.70", "0.50", "0.183", "UP"))
+    ws.append(_mk_weekly_stub("2026-12-24"))
+
+    # Week 4: Future PENDING week ending 2027-01-01 (2026-12-28 .. 2027-01-01)
+    ws.append(_mk_daily_row("MONDAY", "2026-12-28", "Mon", 14, act_dir="PENDING"))
+    ws.append(_mk_daily_row("TUESDAY", "2026-12-29", "Tue", 15, act_dir="PENDING"))
+    ws.append(_mk_daily_row("WEDNESDAY", "2026-12-30", "Wed", 16, act_dir="PENDING"))
+    ws.append(_mk_daily_row("THURSDAY", "2026-12-31", "Thu", 17, act_dir="PENDING"))
+    ws.append(_mk_daily_row("FRIDAY", "2027-01-01", "Fri", 18, act_dir="PENDING"))
+    ws.append(_mk_weekly_stub("2027-01-01"))
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    amzn_2012_2027_bytes = buf.getvalue()
+
+    app = create_app(data_dir=tmp_path / "amzn_2012_split")
+    with TestClient(app) as client:
+        # 1A. Silver dataset (~$35/oz, max < $100) rejected with HTTP 400
+        silver_35_bytes = _build_94col_xlsx_bytes(start_price=35.00, settled_days=30, pending_days=3)
+        r_silver = client.post(
+            "/api/datasets/amzn/upload",
+            files={
+                "file": (
+                    "silver_35.xlsx",
+                    silver_35_bytes,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert r_silver.status_code == 400
+
+        # 1B. Gold dataset (~$2650/oz, max > $1000) rejected with HTTP 400
+        gold_2650_bytes = _build_94col_xlsx_bytes(start_price=2650.00, settled_days=20, pending_days=2)
+        r_gold = client.post(
+            "/api/datasets/amzn/upload",
+            files={
+                "file": (
+                    "gold_2650.xlsx",
+                    gold_2650_bytes,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert r_gold.status_code == 400
+
+        # 2. Historical 2012 ($8.655) + 2026 ($273.70) + 2027 PENDING AMZN dataset succeeds!
+        r_up = client.post(
+            "/api/datasets/amzn/upload",
+            files={
+                "file": (
+                    "amzn_2012_2027_split_adjusted.xlsx",
+                    amzn_2012_2027_bytes,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert r_up.status_code == 200
+        aud = r_up.json()["audit"]
+        assert aud["settled_rows"] == 13
+        assert aud["pending_rows"] == 5
+        assert aud["weekly_settled_rows"] == 3
+        assert aud["weekly_pending_rows"] == 1
+        assert aud["weekly_first_pending_date"] == "2027-01-01"
+        wk_by_date = {w["date"]: w for w in aud["weekly_dates"]}
+        assert wk_by_date["2012-01-06"]["actual_dir"] == "UP"
+        assert wk_by_date["2012-04-27"]["actual_dir"] == "UP"
+        assert wk_by_date["2026-12-24"]["actual_dir"] == "UP"
+        assert wk_by_date["2027-01-01"]["actual_dir"] == "PENDING"
+
+    # 3. Simulate pre-fix Parquet on /app/data (2012 n89/n90 NULL & 2012 WEEKLY marked PENDING while s89/s90 strings exist)
+    legacy_dir = tmp_path / "legacy_railway_volume"
+    (legacy_dir / "datasets").mkdir(parents=True, exist_ok=True)
+    src_pq = app.state.storage.parquet_path("amzn")
+    tbl_dict = pq.read_table(src_pq).to_pydict()
+    schema = pq.read_schema(src_pq)
+
+    for i in range(len(tbl_dict["norm_date"])):
+        nd = tbl_dict["norm_date"][i]
+        if nd < "2018-01-10":
+            if tbl_dict["is_daily"][i]:
+                # Keep raw s89/s90 ("8.655", "8.9515", ...) untouched, null out n89/n90 just like old $60 floor
+                tbl_dict["n89"][i] = None
+                tbl_dict["n90"][i] = None
+            elif tbl_dict["is_weekly"][i]:
+                # Corrupt 2012 weekly rows to PENDING just like old $60 floor
+                tbl_dict["actual_dir_norm"][i] = "PENDING"
+                tbl_dict["s89"][i] = "PENDING"
+                tbl_dict["s90"][i] = "PENDING"
+                tbl_dict["s91"][i] = "PENDING"
+                tbl_dict["s92"][i] = "PENDING"
+                tbl_dict["s93"][i] = "PENDING"
+                tbl_dict["n89"][i] = None
+                tbl_dict["n90"][i] = None
+                tbl_dict["n91"][i] = None
+                tbl_dict["n92"][i] = None
+
+    legacy_pq = legacy_dir / "datasets" / "amzn.parquet"
+    corrupted_tbl = pa.Table.from_pydict(tbl_dict, schema=schema)
+    pq.write_table(corrupted_tbl, legacy_pq, compression="zstd")
+
+    # Boot fresh app pointing to legacy_railway_volume WITHOUT re-uploading Excel -> auto-repairs on startup!
+    repaired_app = create_app(data_dir=legacy_dir)
+    with TestClient(repaired_app) as client2:
+        r_aud2 = client2.get("/api/audit?profile_id=amzn")
+        assert r_aud2.status_code == 200
+        aud2 = r_aud2.json()["audit"]
+        assert aud2["weekly_settled_rows"] == 3
+        assert aud2["weekly_pending_rows"] == 1
+        assert aud2["weekly_first_pending_date"] == "2027-01-01"
+        wk2 = {w["date"]: w for w in aud2["weekly_dates"]}
+        assert wk2["2012-01-06"]["actual_dir"] == "UP"
+        assert wk2["2012-04-27"]["actual_dir"] == "UP"
+        assert wk2["2026-12-24"]["actual_dir"] == "UP"
+        assert wk2["2027-01-01"]["actual_dir"] == "PENDING"
+
+        # Verify numeric n89/n90 & formatted cells restored on 2012-01-03 daily and 2012-01-06 weekly
+        r_q_d = client2.post(
+            "/api/manual/query",
+            json={"profile_id": "amzn", "timeframe": "daily", "target_date": "2012-01-03", "full_columns": True},
+        )
+        assert r_q_d.status_code == 200
+        tr_d = r_q_d.json()["target_row"]
+        assert tr_d["price"] == 8.95
+        assert tr_d["cells"]["Open_Price"] == "8.655"
+        assert tr_d["cells"]["Close_Price"] == "8.9515"
+
+        r_q_w = client2.post(
+            "/api/manual/query",
+            json={"profile_id": "amzn", "timeframe": "weekly", "target_date": "2012-01-06", "full_columns": True},
+        )
+        assert r_q_w.status_code == 200
+        tr_w = r_q_w.json()["target_row"]
+        assert tr_w["actual_dir"] == "UP"
+        assert tr_w["cells"]["Open_Price"] == "8.65"
+        assert tr_w["cells"]["Close_Price"] == "9.13"
+        assert tr_w["cells"]["Price_Change"] == "0.48"
+

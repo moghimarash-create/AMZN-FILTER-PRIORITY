@@ -574,3 +574,102 @@ def upgrade_parquet_weekly_in_place(parquet_path: Path, source_label: str = "wee
     for r_i in range(num_rows):
         raw_rows.append([str(cols_py[c_i][r_i] or "") for c_i in range(94)])
     return rows_to_parquet(raw_rows, parquet_path, source_label=source_label)
+
+
+def needs_parquet_price_or_weekly_repair(parquet_path: Path) -> bool:
+    """
+    Detect whether an existing Parquet file requires in-place numeric price (`n89`/`n90`) or
+    WEEKLY settlement enrichment repair from preserved raw string columns (`s01..s94`):
+      1. Missing required WEEKLY / numeric schema columns, OR
+      2. Any row whose raw string `Open_Price` (`s89`) or `Close_Price` (`s90`) is a valid AMZN price
+         under `[MIN_VALID_PRICE_USD, MAX_VALID_PRICE_USD]` while `n89` or `n90` is NULL
+         (e.g. 2012-2017 20-for-1 split-adjusted AMZN rows `$8.655..$59.99` ingested under `$60` floor), OR
+      3. Any `WEEKLY` row marked `PENDING` even though all `DAILY` rows of its week are settled (`UP`/`DOWN`)
+         with valid `Open_Price` / `Close_Price` strings.
+    """
+    if not parquet_path.exists():
+        return False
+    required_cols = {
+        "n05",
+        "n15",
+        "n28",
+        "is_daily",
+        "is_weekly",
+        "week_start_date",
+        "week_end_date",
+        "trading_days_count",
+        "actual_dir_norm",
+        "s89",
+        "n89",
+        "s90",
+        "n90",
+    }
+    schema_cols = set(pq.read_schema(parquet_path).names)
+    if required_cols - schema_cols:
+        return True
+
+    probe = pq.read_table(
+        parquet_path,
+        columns=[
+            "is_daily",
+            "is_weekly",
+            "week_start_date",
+            "week_end_date",
+            "actual_dir_norm",
+            "s89",
+            "n89",
+            "s90",
+            "n90",
+        ],
+    ).to_pydict()
+
+    is_daily_col = probe["is_daily"]
+    is_weekly_col = probe["is_weekly"]
+    ws_col = probe["week_start_date"]
+    we_col = probe["week_end_date"]
+    ad_col = probe["actual_dir_norm"]
+    s89_col = probe["s89"]
+    n89_col = probe["n89"]
+    s90_col = probe["s90"]
+    n90_col = probe["n90"]
+
+    week_daily_status: Dict[Tuple[str, str], List[bool]] = {}
+    n_rows = len(is_daily_col)
+    for i in range(n_rows):
+        s89_v = validate_amzn_price(clean_numeric_value(s89_col[i]))
+        s90_v = validate_amzn_price(clean_numeric_value(s90_col[i]))
+        if (s89_v is not None and n89_col[i] is None) or (s90_v is not None and n90_col[i] is None):
+            return True
+        if is_daily_col[i]:
+            wk_pair = (str(ws_col[i] or ""), str(we_col[i] or ""))
+            day_ok = (
+                str(ad_col[i] or "").strip().upper() in ("UP", "DOWN")
+                and s89_v is not None
+                and s90_v is not None
+            )
+            week_daily_status.setdefault(wk_pair, []).append(day_ok)
+
+    for i in range(n_rows):
+        if is_weekly_col[i] and str(ad_col[i] or "").strip().upper() == "PENDING":
+            wk_pair = (str(ws_col[i] or ""), str(we_col[i] or ""))
+            day_flags = week_daily_status.get(wk_pair)
+            if day_flags and all(day_flags):
+                return True
+
+    return False
+
+
+def ensure_parquet_price_and_weekly_repaired(
+    parquet_path: Path,
+    source_label: str = "amzn_split_price_auto_repair",
+) -> bool:
+    """
+    Inspect `parquet_path` and atomically rebuild numeric price columns + WEEKLY settlement aggregation
+    in place from `s01..s94` if needed. Returns `True` when a repair rewrite was performed.
+    """
+    if not parquet_path.exists():
+        return False
+    if not needs_parquet_price_or_weekly_repair(parquet_path):
+        return False
+    upgrade_parquet_weekly_in_place(parquet_path, source_label=source_label)
+    return True

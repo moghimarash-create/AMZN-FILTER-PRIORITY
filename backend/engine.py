@@ -115,6 +115,10 @@ class DuckDBEngine:
         tbl = self._table_name(profile_id)
         with self._lock:
             if force or self._loaded_mtimes.get(profile_id) != mtime:
+                from .weekly_aggregator import ensure_parquet_price_and_weekly_repaired
+
+                if ensure_parquet_price_and_weekly_repaired(parquet_path):
+                    mtime = parquet_path.stat().st_mtime_ns
                 escaped_path = str(parquet_path).replace("'", "''")
                 self._conn.execute(
                     f"CREATE OR REPLACE TABLE {tbl} AS SELECT * FROM read_parquet('{escaped_path}')"

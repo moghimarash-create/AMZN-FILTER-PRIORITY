@@ -46,9 +46,13 @@ PRICE_DECIMALS: int = 2
 STRIKE_STEP_USD: float = 1.00
 WEEKLY_STRIKE_STEP_USD: float = 2.50
 
-# Amazon (AMZN) USD Price Sanity Validation Bounds ($60.00 .. $1000.00/share — auto-rejects Gold & Silver sheets)
-MIN_VALID_PRICE_USD: float = 60.0
+# Amazon (AMZN) USD Price Sanity Validation Bounds:
+# - Single-row bounds [$5.00 .. $1000.00/share] cover 20-for-1 split-adjusted 2012-2026 AMZN prices ($8.655 .. $284.02+)
+# - Dataset-level max-price bounds [$100.00 .. $1000.00/share] auto-reject Silver (~$20-$55) and Gold/BTC (>$1000) sheets
+MIN_VALID_PRICE_USD: float = 5.0
 MAX_VALID_PRICE_USD: float = 1000.0
+MIN_DATASET_MAX_PRICE_USD: float = 100.0
+MAX_DATASET_MAX_PRICE_USD: float = 1000.0
 
 # Amazon-Scaled Live Ladder Implied Move ($) & 14-Day ATR Fallback Bounds (2 decimal places)
 DEFAULT_LIVE_IMPLIED_MOVE_USD: float = 4.50
@@ -112,9 +116,9 @@ def round_asset_price(value: float) -> float:
 
 def validate_amzn_price(value: Optional[float]) -> Optional[float]:
     """
-    Validate that a parsed Amazon (`AMZN`) USD price is finite and lies within AMZN scale
-    `[MIN_VALID_PRICE_USD, MAX_VALID_PRICE_USD]` (`$60.00 .. $1000.00`), rounded to `PRICE_DECIMALS` (2 decimals).
-    Returns `None` when absent or outside valid bounds (rejecting Gold ~$2650 and Silver ~$30-$45 sheets).
+    Validate that a parsed Amazon (`AMZN`) USD price is finite and lies within single-row AMZN scale
+    `[MIN_VALID_PRICE_USD, MAX_VALID_PRICE_USD]` (`$5.00 .. $1000.00`, covering 2012+ 20-for-1 split-adjusted prices),
+    rounded to `PRICE_DECIMALS` (2 decimals). Returns `None` when absent or outside valid bounds.
     """
     if value is None:
         return None

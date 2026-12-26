@@ -624,6 +624,9 @@ class _IndexedDataset:
     """Fast in-memory representation of a 94-column DAILY (3,914) or WEEKLY (790) slice for bitmask narrowing."""
 
     def __init__(self, parquet_path: Path, timeframe: str = "daily") -> None:
+        from .weekly_aggregator import ensure_parquet_price_and_weekly_repaired
+
+        ensure_parquet_price_and_weekly_repaired(parquet_path)
         self.timeframe = _clean_timeframe(timeframe)
         str_cols = ", ".join(c.str_col for c in COLUMNS_94)
         num_specs = [c for c in COLUMNS_94 if c.has_numeric]

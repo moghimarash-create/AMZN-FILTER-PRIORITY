@@ -192,17 +192,13 @@ class StorageManager:
 
     def ensure_initialized(self) -> None:
         self.datasets_dir.mkdir(parents=True, exist_ok=True)
-        required_pq_cols = {"n05", "n15", "n28", "is_weekly", "week_start_date", "week_end_date", "trading_days_count"}
 
-        # Auto-upgrade any uploaded Amazon (AMZN) Parquet files in datasets_dir missing WEEKLY columns
-        # (Starts with an empty datasets_dir until the AMZN .xlsx file is uploaded)
+        # Auto-upgrade or auto-repair any uploaded Amazon (AMZN) Parquet files in datasets_dir
+        # (rebuilds numeric split-adjusted 2012-2017 n89/n90 prices & WEEKLY settlement from preserved s01..s94)
         for pq_file in self.datasets_dir.glob("*.parquet"):
             try:
-                import pyarrow.parquet as pq
-                cols_set = set(pq.read_schema(pq_file).names)
-                if required_pq_cols - cols_set:
-                    from .weekly_aggregator import upgrade_parquet_weekly_in_place
-                    upgrade_parquet_weekly_in_place(pq_file, source_label="weekly_upgrade")
+                from .weekly_aggregator import ensure_parquet_price_and_weekly_repaired
+                ensure_parquet_price_and_weekly_repaired(pq_file)
             except Exception:
                 continue
 

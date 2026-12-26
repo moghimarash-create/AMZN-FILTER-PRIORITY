@@ -18,7 +18,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .asset_config import (
+    MAX_DATASET_MAX_PRICE_USD,
     MAX_VALID_PRICE_USD,
+    MIN_DATASET_MAX_PRICE_USD,
     MIN_VALID_PRICE_USD,
     PRICE_DECIMALS,
     validate_amzn_price,
@@ -310,6 +312,8 @@ def rows_to_parquet(
     weekly_down_count = 0
     valid_price_cells = 0
     out_of_range_price_cells = 0
+    max_raw_positive_price: Optional[float] = None
+    max_valid_price: Optional[float] = None
 
     for r, meta in zip(enriched_rows, enriched_meta):
         is_daily = bool(meta["is_daily"])
@@ -355,12 +359,16 @@ def rows_to_parquet(
                     if raw_num is None:
                         num_cols_data[spec.num_col].append(None)
                     else:
+                        if raw_num > 0 and (max_raw_positive_price is None or raw_num > max_raw_positive_price):
+                            max_raw_positive_price = raw_num
                         valid_p = validate_amzn_price(raw_num)
                         if valid_p is None:
                             out_of_range_price_cells += 1
                             num_cols_data[spec.num_col].append(None)
                         else:
                             valid_price_cells += 1
+                            if max_valid_price is None or valid_p > max_valid_price:
+                                max_valid_price = valid_p
                             num_cols_data[spec.num_col].append(valid_p)
                 elif idx_0 in (2, 90):  # DAILY PRIC (C=3), Price_Change (CL=91)
                     num_cols_data[spec.num_col].append(
@@ -373,6 +381,23 @@ def rows_to_parquet(
         raise ValueError(
             f"مقادیر قیمت باز/بسته شدن خارج از مقیاس معتبر آمازون (${MIN_VALID_PRICE_USD:.2f} تا ${MAX_VALID_PRICE_USD:.2f}) هستند؛ "
             "لطفاً اطمینان حاصل کنید که فایل اکسل سهام آمازون (AMZN) و نه دارایی دیگری (مانند طلا یا نقره) بارگذاری شده است."
+        )
+
+    if max_raw_positive_price is not None and max_raw_positive_price > MAX_DATASET_MAX_PRICE_USD:
+        raise ValueError(
+            f"سقف قیمت دیتاست (${max_raw_positive_price:.2f}) بالاتر از سقف مجاز سهام آمازون (${MAX_DATASET_MAX_PRICE_USD:.2f}) است؛ "
+            "لطفاً اطمینان حاصل کنید که فایل اکسل سهام آمازون (AMZN) و نه دارایی دیگری (مانند طلا یا بیت‌کوین) بارگذاری شده است."
+        )
+
+    if valid_price_cells > 0 and (
+        max_valid_price is None
+        or max_valid_price < MIN_DATASET_MAX_PRICE_USD
+        or max_valid_price > MAX_DATASET_MAX_PRICE_USD
+    ):
+        shown_max = max_valid_price if max_valid_price is not None else 0.0
+        raise ValueError(
+            f"سقف قیمت معتبر دیتاست (${shown_max:.2f}) خارج از بازه سقف مجاز آمازون (${MIN_DATASET_MAX_PRICE_USD:.2f} تا ${MAX_DATASET_MAX_PRICE_USD:.2f}) است؛ "
+            "فایل‌های اکسل نقره (سقف زیر ۱۰۰ دلار) و طلا (بالای ۱۰۰۰ دلار) در سرویس آمازون (AMZN) پذیرفته نمی‌شوند."
         )
 
     arrays: List[pa.Array] = [
