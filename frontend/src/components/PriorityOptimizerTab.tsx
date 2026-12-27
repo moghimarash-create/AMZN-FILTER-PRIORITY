@@ -18,6 +18,7 @@ import {
   EnsembleLeaderboardResponse,
   OptimizedChainCandidate,
   PriorityChain,
+  PriorityChainSaveResponse,
   TimeframeMode,
 } from '../types';
 import { CollapsibleBox } from './CollapsibleBox';
@@ -32,13 +33,15 @@ interface Props {
   chains: PriorityChain[];
   onSaveChain: (payload: {
     chain_id?: string;
+    active_chain_id?: string;
     name?: string;
     method_badge?: string;
     order_mode?: 'priority' | 'largest_freq';
     min_samples?: number;
+    min_rows?: number;
     steps?: ChainStep[];
     reset_defaults?: boolean;
-  }) => Promise<void>;
+  }) => Promise<PriorityChainSaveResponse | void>;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -82,7 +85,9 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
   onNotify,
 }) => {
   const isWeekly = timeframe === 'weekly';
-  const [minSamples, setMinSamples] = useState<number>(activeChain?.min_samples ?? 5);
+  const defaultTfMin = isWeekly ? 4 : 5;
+  const [minSamples, setMinSamples] = useState<number>(defaultTfMin);
+  const [executedMinSamples, setExecutedMinSamples] = useState<number>(defaultTfMin);
   const [maxSteps, setMaxSteps] = useState<number>(isWeekly ? 5 : 6);
   const [requireDayFirst, setRequireDayFirst] = useState<boolean>(true);
   const [targetWindow, setTargetWindow] = useState<string>('composite');
@@ -101,27 +106,39 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
   const [ensembleSortBy, setEnsembleSortBy] = useState<EnsembleSortKey>('composite');
 
   useEffect(() => {
+    const nextMin = isWeekly ? 4 : 5;
     setResults([]);
     setMetaInfo(null);
-    setMinSamples(activeChain?.min_samples ?? 5);
+    setMinSamples(nextMin);
+    setExecutedMinSamples(nextMin);
     setMaxSteps(isWeekly ? 5 : 6);
     setTargetWindow('composite');
-  }, [timeframe, activeChain?.min_samples, isWeekly]);
+  }, [timeframe, isWeekly]);
 
   const disc1Id = isWeekly ? 'weekly_discovery_1' : 'daily_discovery_1';
   const disc2Id = isWeekly ? 'weekly_discovery_2' : 'daily_discovery_2';
 
+  const disc1Chain = useMemo(
+    () => chains.find((c) => c.id === disc1Id) || null,
+    [chains, disc1Id]
+  );
+  const disc2Chain = useMemo(
+    () => chains.find((c) => c.id === disc2Id) || null,
+    [chains, disc2Id]
+  );
+
   const disc1Sig = useMemo(() => {
-    const ch = chains.find((c) => c.id === disc1Id);
-    if (!ch || ch.is_empty) return '';
-    return stepsSignature(ch.steps);
-  }, [chains, disc1Id]);
+    if (!disc1Chain || disc1Chain.is_empty) return '';
+    return stepsSignature(disc1Chain.steps);
+  }, [disc1Chain]);
 
   const disc2Sig = useMemo(() => {
-    const ch = chains.find((c) => c.id === disc2Id);
-    if (!ch || ch.is_empty) return '';
-    return stepsSignature(ch.steps);
-  }, [chains, disc2Id]);
+    if (!disc2Chain || disc2Chain.is_empty) return '';
+    return stepsSignature(disc2Chain.steps);
+  }, [disc2Chain]);
+
+  const disc1MinRows = disc1Chain?.min_rows ?? disc1Chain?.min_samples ?? defaultTfMin;
+  const disc2MinRows = disc2Chain?.min_rows ?? disc2Chain?.min_samples ?? defaultTfMin;
 
   const refreshEnsembleLeaderboard = useCallback(async () => {
     if (!profileId) return;
@@ -147,7 +164,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
   // Auto-refresh 6-ensemble leaderboard on mount, timeframe change, targetDate change, or Discovery 1/2 updates
   useEffect(() => {
     refreshEnsembleLeaderboard();
-  }, [refreshEnsembleLeaderboard, disc1Sig, disc2Sig]);
+  }, [refreshEnsembleLeaderboard, disc1Sig, disc2Sig, disc1MinRows, disc2MinRows]);
 
   const sortedEnsembles = useMemo<EnsembleLeaderboardItem[]>(() => {
     const arr = [...(ensembleBoard?.ensembles || [])];
@@ -168,7 +185,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
   }, [ensembleBoard?.ensembles, ensembleSortBy]);
 
   const handleActivateEnsemble = async (item: EnsembleLeaderboardItem) => {
-    await onSaveChain({ chain_id: item.chain_id });
+    await onSaveChain({ chain_id: item.chain_id, active_chain_id: item.chain_id });
     onNotify(`فرمول توافقی «${item.name}» به عنوان فرمول اولویت فعال انتخاب شد.`);
   };
 
@@ -194,10 +211,13 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
         profile_id: profileId,
         timeframe,
         min_samples: minSamples,
+        min_rows: minSamples,
         max_steps: maxSteps,
         require_day_first: isWeekly ? false : requireDayFirst,
         target_window: targetWindow,
       });
+      const resolvedRunMin = res.min_rows ?? res.min_samples ?? minSamples;
+      setExecutedMinSamples(resolvedRunMin);
       setResults(res.chains);
       setMetaInfo({
         ms: res.query_ms,
@@ -205,7 +225,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
         windowLabels: res.window_labels || [],
       });
       onNotify(
-        `بهینه‌سازی چندبازه Walk-Forward (${isWeekly ? 'هفتگی 13W/26W/52W/104W' : 'روزانه'}) روی ${res.evaluated_candidates} کاندید ۹۴ ستونی در ${res.query_ms} میلی‌ثانیه کامل شد.`
+        `بهینه‌سازی چندبازه Walk-Forward (${isWeekly ? 'هفتگی 13W/26W/52W/104W' : 'روزانه'}) با min=${resolvedRunMin} روی ${res.evaluated_candidates} کاندید ۹۴ ستونی در ${res.query_ms} میلی‌ثانیه کامل شد.`
       );
     } catch (err: unknown) {
       onNotify(err instanceof Error ? err.message : 'خطا در اجرای بهینه‌ساز', true);
@@ -216,23 +236,31 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
 
   const handleSaveToDiscoverySlot = async (cand: OptimizedChainCandidate, slotNum: 1 | 2) => {
     const slotId = isWeekly ? `weekly_discovery_${slotNum}` : `daily_discovery_${slotNum}`;
-    await onSaveChain({
+    const slotMin = cand.min_rows ?? cand.min_samples ?? executedMinSamples ?? minSamples;
+    const saveRes = await onSaveChain({
       chain_id: slotId,
+      active_chain_id: slotId,
       method_badge: isWeekly ? `WEEKLY-DISC-${slotNum}` : `DAILY-DISC-${slotNum}`,
       order_mode: 'priority',
-      min_samples: minSamples,
+      min_samples: slotMin,
+      min_rows: slotMin,
       steps: cand.steps,
     });
-    onNotify(`فرمول ردیف #${cand.rank} در اسلات «🧪 فرمول کشف ${slotNum}» نشست و فعال شد.`);
+    const verifiedSuffix = saveRes && saveRes.disk_verified ? ' (ذخیره دیسک تأیید شد ✓)' : '';
+    onNotify(
+      `فرمول ردیف #${cand.rank} با حداقل ${slotMin} ردیف در اسلات «🧪 فرمول کشف ${slotNum}» نشست و فعال شد${verifiedSuffix}.`
+    );
   };
 
   const handleAddAsNewCustomFormula = async (cand: OptimizedChainCandidate) => {
+    const slotMin = cand.min_rows ?? cand.min_samples ?? executedMinSamples ?? minSamples;
     await onSaveChain({
       order_mode: 'priority',
-      min_samples: minSamples,
+      min_samples: slotMin,
+      min_rows: slotMin,
       steps: cand.steps,
     });
-    onNotify(`فرمول ردیف #${cand.rank} به عنوان فرمول جدید به انتهای لیست فرمول‌ها اضافه و فعال شد.`);
+    onNotify(`فرمول ردیف #${cand.rank} با حداقل ${slotMin} ردیف به عنوان فرمول جدید اضافه و فعال شد.`);
   };
 
   const hdrW1 = isWeekly ? 'برد ۳ ماه (۱۳ هفته)' : 'برد ۱ ماه (~۲۲ روز)';
@@ -707,8 +735,9 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
                 <tbody className="divide-y divide-slate-100">
                   {visibleResults.map((cand) => {
                     const sig = stepsSignature(cand.steps);
-                    const inDisc1 = Boolean(sig && disc1Sig === sig);
-                    const inDisc2 = Boolean(sig && disc2Sig === sig);
+                    const candMin = cand.min_rows ?? cand.min_samples ?? executedMinSamples ?? minSamples;
+                    const inDisc1 = Boolean(sig && disc1Sig === sig && disc1MinRows === candMin);
+                    const inDisc2 = Boolean(sig && disc2Sig === sig && disc2MinRows === candMin);
                     const famCls =
                       FAMILY_BADGE_STYLES[cand.lead_family_key || ''] ||
                       'bg-slate-100 text-slate-800 border-slate-300';

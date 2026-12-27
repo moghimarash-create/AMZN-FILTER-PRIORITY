@@ -3194,4 +3194,324 @@ def test_kxamznperp_margin_api_isolation_sentinel_sanitization_and_2026_12_28_ud
         assert fb_json["quote"]["price_source"] in ("EXCEL_PARQUET_P0", "YAHOO_SYNC_CLOSE")
 
 
+def test_discovery_slots_atomic_disk_persistence_min_rows_5_reinit_and_ensemble_autopilot_fidelity(
+    tmp_path: Path,
+) -> None:
+    """
+    Regression test for Discovery 1 & 2 (`DAILY-DISC-1` / `DAILY-DISC-2` and `WEEKLY-DISC-1` / `WEEKLY-DISC-2`):
+      1. Atomic server-side write on one-click optimizer/panel save persists exact `steps` (columns, exact/range
+         modes, float tolerances), `min_rows=5`, `order_mode`, and `active_chain_id` into `priority_chains.json`
+         even when slots previously had `min_samples=7`, returning `persisted=True` & `disk_verified=True`.
+      2. Full service & StorageManager re-initialization from disk preserves `steps`, `min_rows=5`, `order_mode`,
+         and `active_chain_id` (including virtual ensemble IDs like `ens_ref3_aligned`) without reverting to
+         `7` or built-in defaults, while `locked_builtin` formulas remain 100% untouched.
+      3. Direct slot evaluation (`/api/auto/run`), consensus (`/api/priority-chains/consensus`), ensembles
+         (`ENS-REF3-UNION` / `ENS-REF3-ALIGNED`), and background `AutoPilotScheduler` strictly honor each
+         slot's saved `min_rows` and never overwrite it with `7`.
+    """
+    import json
+    from backend.storage import StorageManager
+
+    data_dir = tmp_path / "persist_disc_min5"
+    (data_dir / "datasets").mkdir(parents=True, exist_ok=True)
+
+    # Pre-seed priority_chains.json with old min_samples=7 on all 4 discovery slots (reproducing the exact bug state)
+    old_steps_7 = [
+        {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
+    ]
+    with open(data_dir / "priority_chains.json", "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "schema_version": 5,
+                "active_chain_id": "daily_discovery_1",
+                "active_weekly_chain_id": "weekly_discovery_1",
+                "chains": [
+                    {
+                        "id": "daily_discovery_1",
+                        "timeframe": "daily",
+                        "is_discovery_slot": True,
+                        "is_empty": False,
+                        "order_mode": "priority",
+                        "min_samples": 7,
+                        "steps": old_steps_7,
+                    },
+                    {
+                        "id": "daily_discovery_2",
+                        "timeframe": "daily",
+                        "is_discovery_slot": True,
+                        "is_empty": False,
+                        "order_mode": "priority",
+                        "min_samples": 7,
+                        "steps": old_steps_7,
+                    },
+                    {
+                        "id": "weekly_discovery_1",
+                        "timeframe": "weekly",
+                        "is_discovery_slot": True,
+                        "is_empty": False,
+                        "order_mode": "priority",
+                        "min_samples": 7,
+                        "steps": [{"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True}],
+                    },
+                    {
+                        "id": "weekly_discovery_2",
+                        "timeframe": "weekly",
+                        "is_discovery_slot": True,
+                        "is_empty": False,
+                        "order_mode": "priority",
+                        "min_samples": 7,
+                        "steps": [{"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True}],
+                    },
+                ],
+            },
+            f,
+        )
+
+    disc1_steps = [
+        {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "Fast5_Yang", "mode": "range", "tolerance": 3.125, "enabled": True},
+        {"col_key": "Channel_B_Score", "mode": "range", "tolerance": 11.45, "enabled": True},
+        {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True},
+    ]
+    disc2_steps = [
+        {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "Air_Score", "mode": "range", "tolerance": 1.875, "enabled": True},
+        {"col_key": "Harmony_Ratio", "mode": "range", "tolerance": 0.0425, "enabled": True},
+        {"col_key": "ELE-PRIM-3", "mode": "exact", "tolerance": 0.0, "enabled": True},
+    ]
+    w_disc1_steps = [
+        {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+        {"col_key": "Channel_C_Score", "mode": "range", "tolerance": 12.75, "enabled": True},
+        {"col_key": "Yin_Score", "mode": "range", "tolerance": 8.25, "enabled": True},
+    ]
+
+    # Phase 1: Boot app #1, upload AMZN 94-col dataset, and save DAILY-DISC-1 & DAILY-DISC-2 with min_rows=5
+    app1 = create_app(data_dir=data_dir)
+    with TestClient(app1) as client1:
+        xlsx_bytes = _build_94col_xlsx_bytes(
+            start_price=245.50,
+            settled_days=65,
+            pending_days=5,
+            include_weekly_rows=True,
+        )
+        r_up = client1.post(
+            "/api/datasets/amzn/upload",
+            files={
+                "file": (
+                    "amzn_persist.xlsx",
+                    xlsx_bytes,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert r_up.status_code == 200
+        target_date = r_up.json()["audit"]["first_pending_date"]
+
+        base1_before = next(
+            c
+            for c in client1.get("/api/priority-chains?timeframe=daily").json()["chains"]
+            if c["id"] == "amzn-weekly-90plus"
+        )
+
+        # Save DAILY-DISC-1 via one-click POST using badge alias `DAILY-DISC-1` and `min_rows=5`
+        r_s1 = client1.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "DAILY-DISC-1",
+                "active_chain_id": "DAILY-DISC-1",
+                "method_badge": "DAILY-DISC-1",
+                "order_mode": "priority",
+                "min_rows": 5,
+                "steps": disc1_steps,
+            },
+        )
+        assert r_s1.status_code == 200
+        assert "no-store" in r_s1.headers.get("cache-control", "")
+        s1_json = r_s1.json()
+        assert s1_json["persisted"] is True
+        assert s1_json["disk_verified"] is True
+        assert s1_json["saved_chain_id"] == "daily_discovery_1"
+        assert s1_json["active_chain_id"] == "daily_discovery_1"
+
+        # Save DAILY-DISC-2 via PUT `/api/priority-chains/DAILY-DISC-2` with `min_rows=5` and activate `ENS-REF3-ALIGNED`
+        r_s2 = client1.put(
+            "/api/priority-chains/DAILY-DISC-2",
+            json={
+                "timeframe": "daily",
+                "active_chain_id": "ENS-REF3-ALIGNED",
+                "order_mode": "largest_freq",
+                "min_rows": 5,
+                "steps": disc2_steps,
+            },
+        )
+        assert r_s2.status_code == 200
+        s2_json = r_s2.json()
+        assert s2_json["persisted"] is True
+        assert s2_json["disk_verified"] is True
+        assert s2_json["saved_chain_id"] == "daily_discovery_2"
+        assert s2_json["active_chain_id"] == "ens_ref3_aligned"
+
+        # Save WEEKLY-DISC-1 with `min_rows=5` as well
+        r_sw1 = client1.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "weekly",
+                "chain_id": "WEEKLY-DISC-1",
+                "active_chain_id": "WEEKLY-DISC-1",
+                "order_mode": "priority",
+                "min_rows": 5,
+                "steps": w_disc1_steps,
+            },
+        )
+        assert r_sw1.status_code == 200
+        assert r_sw1.json()["persisted"] is True
+        assert r_sw1.json()["disk_verified"] is True
+        assert r_sw1.json()["active_chain_id"] == "weekly_discovery_1"
+
+    # Phase 2: Re-initialize a brand-new StorageManager AND brand-new FastAPI app strictly from disk
+    reloaded_storage = StorageManager(data_dir=data_dir)
+    d_state_disk = reloaded_storage.load_chains_state("daily")
+    assert d_state_disk["active_chain_id"] == "ens_ref3_aligned"
+    d_by_id_disk = {c["id"]: c for c in d_state_disk["chains"]}
+    assert d_by_id_disk["daily_discovery_1"]["min_rows"] == 5
+    assert d_by_id_disk["daily_discovery_1"]["min_samples"] == 5
+    assert d_by_id_disk["daily_discovery_2"]["min_rows"] == 5
+    assert d_by_id_disk["daily_discovery_2"]["min_samples"] == 5
+    assert d_by_id_disk["daily_discovery_2"]["order_mode"] == "largest_freq"
+
+    app2 = create_app(data_dir=data_dir)
+    with TestClient(app2) as client2:
+        r_get_d = client2.get("/api/priority-chains?timeframe=daily")
+        assert r_get_d.status_code == 200
+        assert "no-store" in r_get_d.headers.get("cache-control", "")
+        get_d = r_get_d.json()
+        assert get_d["active_chain_id"] == "ens_ref3_aligned"
+
+        chains_d = {c["id"]: c for c in get_d["chains"]}
+        # Locked built-in Base 1 is 100% untouched
+        assert chains_d["amzn-weekly-90plus"]["steps"] == base1_before["steps"]
+        assert chains_d["amzn-weekly-90plus"]["locked_builtin"] is True
+
+        # DAILY-DISC-1 & DAILY-DISC-2 steps, tolerances, order_mode, and min_rows=5 survived restart identically
+        d1_after = chains_d["daily_discovery_1"]
+        d2_after = chains_d["daily_discovery_2"]
+        assert d1_after["min_rows"] == 5 and d1_after["min_samples"] == 5
+        assert d1_after["order_mode"] == "priority"
+        assert [
+            (s["col_key"], s["mode"], round(float(s["tolerance"]), 4), bool(s["enabled"]))
+            for s in d1_after["steps"]
+        ] == [
+            (s["col_key"], s["mode"], round(float(s["tolerance"]), 4), bool(s["enabled"]))
+            for s in disc1_steps
+        ]
+
+        assert d2_after["min_rows"] == 5 and d2_after["min_samples"] == 5
+        assert d2_after["order_mode"] == "largest_freq"
+        assert [
+            (s["col_key"], s["mode"], round(float(s["tolerance"]), 4), bool(s["enabled"]))
+            for s in d2_after["steps"]
+        ] == [
+            (s["col_key"], s["mode"], round(float(s["tolerance"]), 4), bool(s["enabled"]))
+            for s in disc2_steps
+        ]
+
+        # Weekly reload check
+        get_w = client2.get("/api/priority-chains?timeframe=weekly").json()
+        assert get_w["active_chain_id"] == "weekly_discovery_1"
+        w1_after = next(c for c in get_w["chains"] if c["id"] == "weekly_discovery_1")
+        assert w1_after["min_rows"] == 5 and w1_after["min_samples"] == 5
+        assert [(s["col_key"], s["mode"], float(s["tolerance"])) for s in w1_after["steps"]] == [
+            (s["col_key"], s["mode"], float(s["tolerance"])) for s in w_disc1_steps
+        ]
+
+        # Phase 3: Evaluate slots & ensembles WITHOUT passing min_samples/steps from frontend (server truth only!)
+        for slot_cid in ("daily_discovery_1", "daily_discovery_2"):
+            r_slot_eval = client2.post(
+                "/api/auto/run",
+                json={
+                    "profile_id": "amzn",
+                    "timeframe": "daily",
+                    "chain_id": slot_cid,
+                    "target_date": target_date,
+                },
+            )
+            assert r_slot_eval.status_code == 200
+            ev_slot = r_slot_eval.json()
+            assert ev_slot["min_rows"] == 5
+            assert ev_slot["min_samples"] == 5
+
+        for ens_cid in ("ens_ref3_union", "ens_ref3_aligned"):
+            r_ens = client2.post(
+                "/api/auto/run",
+                json={
+                    "profile_id": "amzn",
+                    "timeframe": "daily",
+                    "chain_id": ens_cid,
+                    "target_date": target_date,
+                },
+            )
+            assert r_ens.status_code == 200
+            ens_members = {m["chain_id"]: m for m in r_ens.json()["ensemble"]["members"]}
+            assert ens_members["daily_discovery_1"]["min_rows"] == 5
+            assert ens_members["daily_discovery_1"]["min_samples"] == 5
+            assert ens_members["daily_discovery_2"]["min_rows"] == 5
+            assert ens_members["daily_discovery_2"]["min_samples"] == 5
+            assert ens_members["daily_discovery_2"]["order_mode"] == "largest_freq"
+
+        r_cons = client2.get(f"/api/priority-chains/consensus?timeframe=daily&target_date={target_date}")
+        assert r_cons.status_code == 200
+        cons_by_id = {f_item["chain_id"]: f_item for f_item in r_cons.json()["formulas"]}
+        assert cons_by_id["daily_discovery_1"]["min_rows"] == 5
+        assert cons_by_id["daily_discovery_2"]["min_rows"] == 5
+
+        # Also verify distinct per-slot min_rows (Slot 1 = 5, Slot 2 = 3) simultaneously in ensemble & Autopilot!
+        r_s2_min3 = client2.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "daily",
+                "chain_id": "daily_discovery_2",
+                "active_chain_id": "ens_ref3_aligned",
+                "order_mode": "largest_freq",
+                "min_rows": 3,
+                "steps": disc2_steps,
+            },
+        )
+        assert r_s2_min3.status_code == 200
+        r_ens_mixed = client2.post(
+            "/api/auto/run",
+            json={
+                "profile_id": "amzn",
+                "timeframe": "daily",
+                "chain_id": "ens_ref3_aligned",
+                "target_date": target_date,
+            },
+        )
+        mixed_members = {m["chain_id"]: m for m in r_ens_mixed.json()["ensemble"]["members"]}
+        assert mixed_members["daily_discovery_1"]["min_rows"] == 5
+        assert mixed_members["daily_discovery_2"]["min_rows"] == 3
+
+        # Verify AutoPilotScheduler resolves both DAILY-DISC-1 (min_rows=5) and daily_discovery_2 (min_rows=3) accurately
+        ap2 = app2.state.autopilot
+        prof2, pq2 = ap2._resolve_active_profile_and_parquet()
+        ap_ch1, _, _, _ = ap2._resolve_chain_for_autopilot(
+            profile_id=prof2["id"],
+            pq_path=pq2,
+            timeframe="daily",
+            configured_chain_id="DAILY-DISC-1",
+            target_date=target_date,
+        )
+        ap_ch2, _, _, _ = ap2._resolve_chain_for_autopilot(
+            profile_id=prof2["id"],
+            pq_path=pq2,
+            timeframe="daily",
+            configured_chain_id="daily_discovery_2",
+            target_date=target_date,
+        )
+        assert ap_ch1["id"] == "daily_discovery_1" and ap_ch1["min_rows"] == 5 and ap_ch1["min_samples"] == 5
+        assert ap_ch2["id"] == "daily_discovery_2" and ap_ch2["min_rows"] == 3 and ap_ch2["min_samples"] == 3
+
+
+
 

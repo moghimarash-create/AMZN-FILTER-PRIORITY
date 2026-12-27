@@ -390,9 +390,24 @@ ENSEMBLE_SPECS_BY_ID: Dict[str, Dict[str, Any]] = {
 ALL_ENSEMBLE_CHAIN_IDS: set[str] = set(ENSEMBLE_SPECS_BY_ID.keys())
 
 
+def _extract_chain_min_rows(ch_obj: Dict[str, Any], tf: str = "daily") -> int:
+    """Resolve authoritative per-slot `min_rows` (`min_samples` alias), strictly preserving saved slot values."""
+    default_min = 4 if str(tf or "daily").strip().lower() == "weekly" else 5
+    raw_val = ch_obj.get("min_rows")
+    if raw_val is None:
+        raw_val = ch_obj.get("min_samples")
+    if raw_val is None:
+        return default_min
+    try:
+        return max(1, int(raw_val))
+    except (TypeError, ValueError):
+        return default_min
+
+
 def build_virtual_ensemble_chains(timeframe: str = "daily") -> List[Dict[str, Any]]:
     """Build the 6 read-only locked virtual ensemble chains for the requested timeframe."""
     tf_k = "weekly" if str(timeframe or "daily").strip().lower() == "weekly" else "daily"
+    default_min = 4 if tf_k == "weekly" else 5
     out: List[Dict[str, Any]] = []
     for spec in ENSEMBLE_CHAIN_SPECS[tf_k]:
         out.append(
@@ -409,7 +424,8 @@ def build_virtual_ensemble_chains(timeframe: str = "daily") -> List[Dict[str, An
                 "name": spec["name"],
                 "method_badge": spec["method_badge"],
                 "order_mode": "priority",
-                "min_samples": 5,
+                "min_samples": default_min,
+                "min_rows": default_min,
                 "max_cap": None,
                 "steps": [],
             }
@@ -436,6 +452,7 @@ ALL_DISCOVERY_SLOT_IDS: Dict[str, Tuple[str, int, str, str]] = {
 DEFAULT_DISCOVERY_SLOT_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "daily_discovery_1": {
         "min_samples": 5,
+        "min_rows": 5,
         "steps": [
             {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "DAY (دقیق)"},
             {"col_key": "Fast5_Yang", "mode": "range", "tolerance": 2.8724, "enabled": True, "label": "Fast5_Yang (±2.8724)"},
@@ -447,6 +464,7 @@ DEFAULT_DISCOVERY_SLOT_DEFAULTS: Dict[str, Dict[str, Any]] = {
     },
     "daily_discovery_2": {
         "min_samples": 5,
+        "min_rows": 5,
         "steps": [
             {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "DAY (دقیق)"},
             {"col_key": "Air_Score", "mode": "range", "tolerance": 2.4624, "enabled": True, "label": "Air_Score (±2.4624)"},
@@ -458,6 +476,7 @@ DEFAULT_DISCOVERY_SLOT_DEFAULTS: Dict[str, Dict[str, Any]] = {
     },
     "weekly_discovery_1": {
         "min_samples": 4,
+        "min_rows": 4,
         "steps": [
             {"col_key": "ELE-PRIM-2", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "ELE-PRIM-2 (دقیق)"},
             {"col_key": "ELE-FINAL-3", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "ELE-FINAL-3 (دقیق)"},
@@ -468,6 +487,7 @@ DEFAULT_DISCOVERY_SLOT_DEFAULTS: Dict[str, Dict[str, Any]] = {
     },
     "weekly_discovery_2": {
         "min_samples": 4,
+        "min_rows": 4,
         "steps": [
             {"col_key": "ELE-PRIM-2", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "ELE-PRIM-2 (دقیق)"},
             {"col_key": "ELE-FINAL-3", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "ELE-FINAL-3 (دقیق)"},
@@ -480,6 +500,7 @@ DEFAULT_DISCOVERY_SLOT_DEFAULTS: Dict[str, Dict[str, Any]] = {
 
 def build_empty_discovery_slot(slot_id: str) -> Dict[str, Any]:
     tf_key, slot_num, prefix_lbl, badge_code = ALL_DISCOVERY_SLOT_IDS[slot_id]
+    def_min = 4 if tf_key == "weekly" else 5
     return {
         "id": slot_id,
         "timeframe": tf_key,
@@ -492,7 +513,8 @@ def build_empty_discovery_slot(slot_id: str) -> Dict[str, Any]:
         "name": f"{prefix_lbl} (خالی — آماده ذخیره از بهینه‌ساز)",
         "method_badge": badge_code,
         "order_mode": "priority",
-        "min_samples": 4 if tf_key == "weekly" else 5,
+        "min_samples": def_min,
+        "min_rows": def_min,
         "max_cap": None,
         "steps": [],
     }
@@ -506,6 +528,7 @@ def build_default_discovery_slot(slot_id: str) -> Dict[str, Any]:
     if not spec or not spec.get("steps"):
         return build_empty_discovery_slot(slot_id)
     steps_copy = copy.deepcopy(spec["steps"])
+    def_min = _extract_chain_min_rows(spec, tf_key)
     return {
         "id": slot_id,
         "timeframe": tf_key,
@@ -517,7 +540,8 @@ def build_default_discovery_slot(slot_id: str) -> Dict[str, Any]:
         "name": build_discovery_slot_title(slot_id, steps_copy),
         "method_badge": badge_code,
         "order_mode": "priority",
-        "min_samples": int(spec.get("min_samples") or (4 if tf_key == "weekly" else 5)),
+        "min_samples": def_min,
+        "min_rows": def_min,
         "max_cap": None,
         "steps": steps_copy,
     }
@@ -1044,7 +1068,7 @@ class SmartNarrowingEngine:
 
         for slot_type, short_lbl, ch_obj in ref_specs:
             resolved = self._resolve_chain_steps(ch_obj.get("steps") or [])
-            safe_min = max(1, int(ch_obj.get("min_samples") or (4 if tf == "weekly" else 5)))
+            safe_min = _extract_chain_min_rows(ch_obj, tf)
             max_cap = ch_obj.get("max_cap")
             ord_mode = str(ch_obj.get("order_mode") or "priority")
 
@@ -1084,6 +1108,8 @@ class SmartNarrowingEngine:
                     "slot_type": slot_type,
                     "short_label": short_lbl,
                     "name": str(ch_obj.get("name") or short_lbl),
+                    "min_samples": safe_min,
+                    "min_rows": safe_min,
                     "predicted_dir": p_dir,
                     "confidence_pct": conf_pct,
                     "up_count": up_c,
@@ -1287,7 +1313,7 @@ class SmartNarrowingEngine:
         tf: str,
     ) -> Dict[str, Any]:
         resolved = self._resolve_chain_steps(ch_obj.get("steps") or [])
-        safe_min = max(1, int(ch_obj.get("min_samples") or (4 if tf == "weekly" else 5)))
+        safe_min = _extract_chain_min_rows(ch_obj, tf)
         raw_cap = ch_obj.get("max_cap")
         max_cap = int(raw_cap) if (raw_cap is not None and int(raw_cap) > 0) else None
         ord_mode = str(ch_obj.get("order_mode") or "priority")
@@ -1307,6 +1333,7 @@ class SmartNarrowingEngine:
             "method_badge": str(ch_obj.get("method_badge") or cid.upper()),
             "order_mode": ord_mode,
             "min_samples": safe_min,
+            "min_rows": safe_min,
             "max_cap": max_cap,
             "resolved_chain": resolved,
             "member_sig": sig,
@@ -1331,7 +1358,7 @@ class SmartNarrowingEngine:
 
         if group == "base3":
             for idx_b in range(min(3, len(base_list))):
-                b_ch = base_list[idx_b]
+                b_ch = by_id.get(base_list[idx_b]["id"], base_list[idx_b])
                 compiled.append(
                     self._compile_member_chain(
                         b_ch,
@@ -1342,7 +1369,7 @@ class SmartNarrowingEngine:
                 )
         elif group == "base5":
             for idx_b in range(min(5, len(base_list))):
-                b_ch = base_list[idx_b]
+                b_ch = by_id.get(base_list[idx_b]["id"], base_list[idx_b])
                 compiled.append(
                     self._compile_member_chain(
                         b_ch,
@@ -1353,8 +1380,9 @@ class SmartNarrowingEngine:
                 )
         else:
             # 'ref3': Base 1 + live Discovery 1 + live Discovery 2 (dynamically synced with top Formula Consensus)
+            base_0 = by_id.get(base_list[0]["id"], base_list[0])
             compiled.append(
-                self._compile_member_chain(base_list[0], "builtin_1", "پایه ۱", tf)
+                self._compile_member_chain(base_0, "builtin_1", "پایه ۱", tf)
             )
             disc1_id = "weekly_discovery_1" if tf == "weekly" else "daily_discovery_1"
             disc2_id = "weekly_discovery_2" if tf == "weekly" else "daily_discovery_2"
@@ -1546,6 +1574,7 @@ class SmartNarrowingEngine:
                     "method_badge": m_def["method_badge"],
                     "order_mode": m_def["order_mode"],
                     "min_samples": m_def["min_samples"],
+                    "min_rows": m_def["min_rows"],
                     "max_cap": m_def["max_cap"],
                     "predicted_dir": m_ev["predicted_dir"],
                     "confidence_pct": m_ev["confidence_pct"],
@@ -3302,6 +3331,7 @@ class SmartNarrowingEngine:
             "ensemble": ev.get("ensemble_meta") if is_ens else None,
             "matched_row_orders": [idx_ds.row_orders[p] for p in matched_positions] if is_ens else None,
             "min_samples": safe_min,
+            "min_rows": safe_min,
             "max_cap": max_cap,
             "order_mode": order_mode,
             "method_badge": method_badge,
@@ -4179,6 +4209,7 @@ class SmartNarrowingEngine:
             "order_mode": order_mode,
             "scaling_mode": "dollar" if str(scaling_mode).strip().lower() == "dollar" else "pct",
             "min_samples": safe_min,
+            "min_rows": safe_min,
             "coverage_pct": 100.0,
             "dropped_days": 0,
             "start_date": start_monday,
@@ -4792,6 +4823,8 @@ class SmartNarrowingEngine:
                 "days_3m": s2["days"],
                 "pnl_3m_usd": s2["pnl_usd"],
                 "coverage_pct": 100.0,
+                "min_samples": safe_min,
+                "min_rows": safe_min,
                 "chain_title": " ← ".join(s["label"] for s in steps_out),
                 "steps": steps_out,
             }
@@ -4845,6 +4878,7 @@ class SmartNarrowingEngine:
             "long_window_label": win_labels[1],
             "evaluated_candidates": len(candidates),
             "min_samples": safe_min,
+            "min_rows": safe_min,
             "max_steps": safe_depth,
             "require_day_first": bool(require_day_first and tf == "daily"),
             "chains": top_chains_out,

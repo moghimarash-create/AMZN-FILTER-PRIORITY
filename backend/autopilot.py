@@ -1055,7 +1055,7 @@ class AutoPilotScheduler:
         chains_state = self.storage.load_chains_state(timeframe=timeframe)
         leaderboard_top1_meta: Optional[Dict[str, Any]] = None
 
-        req_cid = configured_chain_id
+        req_cid = self.storage.resolve_chain_alias(configured_chain_id, timeframe=timeframe) or configured_chain_id
         if configured_chain_id == "auto_top1_ensemble":
             lb = self.smart_engine.compute_ensemble_leaderboard(
                 profile_id=profile_id,
@@ -2892,6 +2892,14 @@ class AutoPilotScheduler:
                             if (pre_ch.get("is_empty") and not pre_ch.get("steps"))
                             else pre_ch["steps"]
                         )
+                        pre_min_s = max(
+                            1,
+                            int(
+                                pre_ch["min_rows"]
+                                if pre_ch.get("min_rows") is not None
+                                else pre_ch.get("min_samples", 5)
+                            ),
+                        )
                         pre_ar = self.smart_engine.run_auto_for_target(
                             profile_id=prof["id"],
                             parquet_path=pq_path,
@@ -2899,7 +2907,7 @@ class AutoPilotScheduler:
                             tbl="",
                             target_date=target_date,
                             chain_steps=pre_steps,
-                            min_samples=int(pre_ch.get("min_samples", 5)),
+                            min_samples=pre_min_s,
                             max_cap=pre_ch.get("max_cap"),
                             include_today=False,
                             order_mode=str(pre_ch.get("order_mode") or "priority"),
@@ -3012,7 +3020,14 @@ class AutoPilotScheduler:
             if (target_chain.get("is_empty") and not target_chain.get("steps"))
             else target_chain["steps"]
         )
-        min_s = int(target_chain.get("min_samples", 5))
+        min_s = max(
+            1,
+            int(
+                target_chain["min_rows"]
+                if target_chain.get("min_rows") is not None
+                else target_chain.get("min_samples", 4 if timeframe == "weekly" else 5)
+            ),
+        )
         max_c = target_chain.get("max_cap")
         ord_m = str(target_chain.get("order_mode") or "priority")
         cs_enabled = bool(cfg["consensus_sizing_enabled"])
@@ -4153,6 +4168,14 @@ class AutoPilotScheduler:
             auto_res: Optional[Dict[str, Any]] = None
             if pq_path is not None:
                 try:
+                    manual_min_s = max(
+                        1,
+                        int(
+                            target_chain["min_rows"]
+                            if target_chain.get("min_rows") is not None
+                            else target_chain.get("min_samples", 4 if eff_tf == "weekly" else 5)
+                        ),
+                    )
                     auto_res = self.smart_engine.run_auto_for_target(
                         profile_id=prof["id"],
                         parquet_path=pq_path,
@@ -4160,7 +4183,7 @@ class AutoPilotScheduler:
                         tbl="",
                         target_date=eff_date,
                         chain_steps=steps,
-                        min_samples=int(target_chain.get("min_samples", 5)),
+                        min_samples=manual_min_s,
                         max_cap=target_chain.get("max_cap"),
                         include_today=False,
                         order_mode=str(target_chain.get("order_mode") or "priority"),

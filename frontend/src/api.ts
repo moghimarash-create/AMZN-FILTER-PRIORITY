@@ -30,14 +30,17 @@ import {
   PriceSyncResponse,
   PriceSyncStatus,
   PriorityChain,
+  PriorityChainSaveResponse,
   TimeframeMode,
   WeeklyScheduleResponse,
 } from './types';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    cache: 'no-store',
     ...init,
     headers: {
+      'Cache-Control': 'no-cache',
       ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
       ...(init?.headers || {}),
     },
@@ -177,22 +180,17 @@ export const api = {
   savePriorityChain(payload: {
     timeframe?: TimeframeMode;
     chain_id?: string;
+    active_chain_id?: string;
     name?: string;
     method_badge?: string;
     order_mode?: 'priority' | 'largest_freq';
     min_samples?: number;
+    min_rows?: number;
     max_cap?: number | null;
     steps?: ChainStep[];
     reset_defaults?: boolean;
     delete_chain_id?: string;
-  }): Promise<{
-    ok: boolean;
-    timeframe?: TimeframeMode;
-    column_defaults?: Record<string, ColumnDefaultTolerance>;
-    active_chain_id: string;
-    active_chain: PriorityChain;
-    chains: PriorityChain[];
-  }> {
+  }): Promise<PriorityChainSaveResponse> {
     return requestJson('/api/priority-chains', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -269,6 +267,7 @@ export const api = {
     target_date?: string;
     include_today: boolean;
     min_samples?: number;
+    min_rows?: number;
     max_cap?: number | null;
     order_mode?: string;
     method_badge?: string;
@@ -289,6 +288,7 @@ export const api = {
     timeframe?: TimeframeMode;
     window: string;
     min_samples?: number;
+    min_rows?: number;
     max_cap?: number | null;
     order_mode?: string;
     include_pending_52: boolean;
@@ -305,6 +305,7 @@ export const api = {
     profile_id: string;
     timeframe?: TimeframeMode;
     min_samples: number;
+    min_rows?: number;
     max_steps: number;
     require_day_first: boolean;
     target_window: string;
@@ -392,6 +393,7 @@ export const api = {
     day_filter?: string;
     steps?: ChainStep[];
     min_samples?: number;
+    min_rows?: number;
     max_cap?: number | null;
     order_mode?: string;
     consensus_sizing_enabled?: boolean;

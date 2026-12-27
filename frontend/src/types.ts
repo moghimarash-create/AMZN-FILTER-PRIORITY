@@ -441,6 +441,7 @@ export interface PriorityChain {
   method_badge: string;
   order_mode?: 'priority' | 'largest_freq';
   min_samples: number;
+  min_rows?: number;
   max_cap?: number | null;
   steps: ChainStep[];
 }
@@ -454,6 +455,7 @@ export interface EnsembleMemberAnatomyItem {
   method_badge: string;
   order_mode: string;
   min_samples: number;
+  min_rows?: number;
   max_cap?: number | null;
   predicted_dir: 'UP' | 'DOWN';
   confidence_pct: number;
@@ -607,6 +609,8 @@ export interface FormulaConsensusItem {
   slot_type: 'builtin_1' | 'discovery_1' | 'discovery_2' | string;
   short_label: string;
   name: string;
+  min_samples?: number;
+  min_rows?: number;
   predicted_dir: 'UP' | 'DOWN';
   confidence_pct: number;
   up_count: number;
@@ -662,6 +666,7 @@ export interface AutoRunResponse {
   pool_mode?: EnsemblePoolMode | null;
   ensemble?: EnsembleExecutionMeta | null;
   min_samples: number;
+  min_rows?: number;
   max_cap?: number | null;
   order_mode?: string;
   method_badge: string;
@@ -770,6 +775,7 @@ export interface WeeklyScheduleResponse {
   order_mode?: string;
   scaling_mode?: KalshiScalingMode;
   min_samples: number;
+  min_rows?: number;
   coverage_pct: number;
   dropped_days?: number;
   start_date?: string;
@@ -823,6 +829,8 @@ export interface OptimizedChainCandidate {
   rank: number;
   timeframe?: TimeframeMode;
   steps_count: number;
+  min_samples?: number;
+  min_rows?: number;
   lead_col_key?: string;
   lead_col_name?: string;
   lead_excel_letter?: string;
@@ -901,11 +909,27 @@ export interface OptimizerResponse {
   query_ms: number;
   evaluated_candidates: number;
   min_samples: number;
+  min_rows?: number;
   max_steps: number;
   require_day_first: boolean;
   short_window_label?: string;
   long_window_label?: string;
   chains: OptimizedChainCandidate[];
+}
+
+export interface PriorityChainSaveResponse {
+  ok: boolean;
+  timeframe?: TimeframeMode;
+  column_defaults?: Record<string, ColumnDefaultTolerance>;
+  active_chain_id: string;
+  active_chain: PriorityChain;
+  chains: PriorityChain[];
+  persisted?: boolean;
+  disk_verified?: boolean;
+  chains_file?: string;
+  chains_file_size_bytes?: number;
+  saved_chain_id?: string | null;
+  saved_at_utc?: string;
 }
 
 // ---- Level 2: Official Kalshi Trade API v2 Live Board, Account, Portfolio & Execution Types ----

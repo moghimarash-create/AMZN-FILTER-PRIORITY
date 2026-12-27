@@ -75,13 +75,15 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
 
     setLoadingDay(dateStr);
     try {
+      const slotMin = activeChain?.min_rows ?? activeChain?.min_samples ?? minSamples;
       const res = await api.runAutoNarrowing({
         profile_id: profileId,
         chain_id: activeChain?.id,
         timeframe,
         target_date: dateStr,
         include_today: false,
-        min_samples: minSamples,
+        min_samples: activeChain?.is_ensemble ? undefined : slotMin,
+        min_rows: activeChain?.is_ensemble ? undefined : slotMin,
         max_cap: activeChain?.max_cap ?? null,
         order_mode: activeChain?.order_mode || 'priority',
         steps: activeChain?.is_ensemble ? undefined : activeChain?.steps,

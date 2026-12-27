@@ -25,6 +25,7 @@ import {
   ColumnSchemaItem,
   FormulaConsensusPayload,
   PriorityChain,
+  PriorityChainSaveResponse,
   TimeframeMode,
   WeeklyScheduleResponse,
 } from '../types';
@@ -48,23 +49,26 @@ interface Props {
   onChangeScorecardWindow: (w: string) => void;
   scorecardData: WeeklyScheduleResponse | null;
   minSamples: number;
-  onChangeMinSamples: (n: number) => void;
+  onChangeMinSamples?: (n: number) => void;
   onUpdateWorkingChain: (patch: {
     steps?: ChainStep[];
     min_samples?: number;
+    min_rows?: number;
     order_mode?: 'priority' | 'largest_freq';
   }) => Promise<void>;
   onSaveChain: (payload: {
     chain_id?: string;
+    active_chain_id?: string;
     name?: string;
     method_badge?: string;
     order_mode?: 'priority' | 'largest_freq';
     min_samples?: number;
+    min_rows?: number;
     max_cap?: number | null;
     steps?: ChainStep[];
     reset_defaults?: boolean;
     delete_chain_id?: string;
-  }) => Promise<void>;
+  }) => Promise<PriorityChainSaveResponse | void>;
   onCopyChainToManualFilters: () => void;
   onOpenWeeklyTab: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -92,7 +96,6 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   onChangeScorecardWindow,
   scorecardData,
   minSamples,
-  onChangeMinSamples,
   onUpdateWorkingChain,
   onSaveChain,
   onCopyChainToManualFilters,
@@ -242,15 +245,20 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   const handleSaveIntoDiscoverySlot = async (slotNum: 1 | 2) => {
     if (!activeChain || activeChain.is_ensemble) return;
     const slotId = isWeekly ? `weekly_discovery_${slotNum}` : `daily_discovery_${slotNum}`;
-    await onSaveChain({
+    const saveRes = await onSaveChain({
       chain_id: slotId,
+      active_chain_id: slotId,
       method_badge: isWeekly ? `WEEKLY-DISC-${slotNum}` : `DAILY-DISC-${slotNum}`,
       order_mode: workingOrderMode,
       min_samples: minSamples,
+      min_rows: minSamples,
       max_cap: activeChain.max_cap ?? null,
       steps,
     });
-    onNotify(`فرمول فعلی با موفقیت در اسلات «🧪 فرمول کشف ${slotNum}» ذخیره و فعال شد.`);
+    const verifiedSuffix = saveRes && saveRes.disk_verified ? ' (ذخیره دیسک تأیید شد ✓)' : '';
+    onNotify(
+      `فرمول فعلی با حداقل ${minSamples} ردیف در اسلات «🧪 فرمول کشف ${slotNum}» ذخیره و فعال شد${verifiedSuffix}.`
+    );
   };
 
   const handleSaveAsNewFormula = async () => {
@@ -261,6 +269,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
       method_badge: isWeekly ? 'WEEKLY-USER' : 'USER-PRIO',
       order_mode: workingOrderMode,
       min_samples: minSamples,
+      min_rows: minSamples,
       max_cap: activeChain.max_cap ?? null,
       steps,
     });
@@ -673,8 +682,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                       value={minSamples}
                       onChange={(e) => {
                         const n = Number(e.target.value);
-                        onChangeMinSamples(n);
-                        onUpdateWorkingChain({ min_samples: n });
+                        onUpdateWorkingChain({ min_samples: n, min_rows: n });
                       }}
                       className="font-mono font-extrabold text-sky-800 bg-transparent focus:outline-none"
                     >
@@ -941,7 +949,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
 
                         <div className="flex items-center justify-between gap-1 pt-1.5 border-t border-slate-200/70">
                           <span dir="ltr" className="font-mono text-[10px] text-slate-500">
-                            min={m.min_samples} · {m.order_mode === 'largest_freq' ? 'freq' : 'prio'}
+                            min={m.min_rows ?? m.min_samples} · {m.order_mode === 'largest_freq' ? 'freq' : 'prio'}
                           </span>
                           <button
                             type="button"
