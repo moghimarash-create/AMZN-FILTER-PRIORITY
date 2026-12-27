@@ -268,9 +268,10 @@ export interface ConsensusSizingMeta {
   effective_badge_text?: string;
 }
 
-export const DUAL_PULLBACK_BADGE_FA =
-  '🎯 دو پوزیشنی دقیق: پله ۱ ATM (~50¢) + پله ۲ لیمیت پولبک (انقضا 11:30 ET · بدون TP)';
-export const STRATEGY4_BADGE_FA = DUAL_PULLBACK_BADGE_FA;
+export const PERP_AUTOPILOT_BADGE_FA =
+  '⚡ پلی‌بوک ۳۲ پترن ثابت هفتگی KXAMZNPERP (بدون استاپ‌لاس · سقف ۲.۵x · ۰.۰۲ سهم)';
+export const DUAL_PULLBACK_BADGE_FA = PERP_AUTOPILOT_BADGE_FA;
+export const STRATEGY4_BADGE_FA = PERP_AUTOPILOT_BADGE_FA;
 
 export interface KalshiTargetsPayload {
   timeframe?: TimeframeMode;
@@ -1466,11 +1467,53 @@ export interface AutoPilotEventLog {
   message: string;
 }
 
+export interface AutoPilotPerpTelemetry {
+  ticker: string;
+  strategy_id: string;
+  active_date: string;
+  week_monday?: string | null;
+  week_friday?: string | null;
+  week_open_p0?: number | null;
+  pattern_code?: string | null;
+  category?: PerpPatternCategory | string | null;
+  category_label_fa?: string | null;
+  command?: string | null;
+  command_label_fa?: string | null;
+  weekly_trend_dir?: 'UP' | 'DOWN' | string | null;
+  weekly_vote_ratio_label?: string | null;
+  target_sign: number;
+  target_position: 'LONG' | 'SHORT' | 'FLAT' | string;
+  target_position_fa: string;
+  target_leverage: number;
+  current_contracts: number;
+  target_contracts: number;
+  delta_contracts: number;
+  share_price_usd?: number | null;
+  contract_price_usd?: number | null;
+  base_budget_usd: number;
+  block_mode: PerpBlockMode;
+  zigzag_mode: PerpZigzagMode;
+  execution_mode?: AutoPilotExecutionMode;
+  window_slot: string;
+  window_reason_fa?: string | null;
+  market_open: boolean;
+  in_eval_window: boolean;
+  is_holiday: boolean;
+  last_scheduler_action?: string | null;
+  last_scheduler_executed?: boolean;
+  last_scheduler_message_fa?: string | null;
+  last_scheduler_at_et?: string | null;
+  next_check_utc?: string | null;
+  next_check_et?: string | null;
+}
+
 export interface AutoPilotStatusResponse {
   ok: boolean;
   strategy_id?: string;
   strategy_badge_fa?: string;
+  active_ticker?: string;
   config: AutoPilotConfig;
+  perp_telemetry?: AutoPilotPerpTelemetry | null;
   phase2_telemetry?: AutoPilotPhase2Telemetry | null;
   price_sync?: PriceSyncStatus | null;
   scheduler_running: boolean;
@@ -1482,6 +1525,8 @@ export interface AutoPilotStatusResponse {
   in_entry_window: boolean;
   last_check_utc: string | null;
   last_check_et: string | null;
+  next_check_utc?: string | null;
+  next_check_et?: string | null;
   today_cycle_state:
     | 'DISABLED'
     | 'POSITION_ENTERED'
@@ -1489,6 +1534,7 @@ export interface AutoPilotStatusResponse {
     | 'WAITING_FOR_EDGE'
     | 'WAITING_PULLBACK_ANTI_CHASE'
     | 'SKIPPED_BY_GATE'
+    | 'SKIP_MARKET_HOLIDAY'
     | 'SCANNING_WINDOW'
     | 'WAITING_FOR_WINDOW'
     | string;
@@ -1638,6 +1684,15 @@ export interface DailyPositionReport {
   shock_guard_active?: boolean;
   strategy_id?: string;
   strategy_badge_fa?: string;
+  pattern_code?: string | null;
+  perp_category?: string | null;
+  perp_category_label_fa?: string | null;
+  target_position?: string | null;
+  target_leverage?: number | null;
+  target_contracts?: number | null;
+  delta_contracts?: number | null;
+  contract_price_usd?: number | null;
+  share_price_usd?: number | null;
   is_locked_final: boolean;
   created_at_utc: string;
   created_at_et: string;

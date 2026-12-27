@@ -377,8 +377,8 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
             <Sparkles className="h-4 w-4 text-cyan-600" />
             <h2 className="text-xs sm:text-sm font-extrabold text-slate-900">
               {isWeekly
-                ? 'کارنامه برد و باخت هفتگی (جمع خام هفتگی ↔ KXAMZNW) و زنجیره اولویت هفتگی'
-                : 'کارنامه برد و باخت بدون نشت داده و زنجیره اولویت ستون‌ها (100% Excel Bounds)'}
+                ? 'کارنامه برد و باخت هفتگی (جمع خام هفتگی ← ترند هفتگی KXAMZNPERP) و زنجیره اولویت هفتگی'
+                : 'کارنامه برد و باخت بدون نشت داده و زنجیره اولویت ستون‌ها (نقشه ۵روزه ← KXAMZNPERP)'}
             </h2>
           </div>
 

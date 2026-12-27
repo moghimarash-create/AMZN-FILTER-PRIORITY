@@ -100,8 +100,7 @@ export const HeaderBar: React.FC<Props> = ({
   const dailyPending = audit?.pending_rows ?? 0;
   const weeklyTotal = audit?.weekly_rows ?? 0;
   const weeklyPending = audit?.weekly_pending_rows ?? 0;
-  const dailySeries = activeProfile?.kalshi_daily_series || 'KXAMZND';
-  const weeklySeries = activeProfile?.kalshi_weekly_series || 'KXAMZNW';
+  const perpTicker = 'KXAMZNPERP';
   const latestSettledLabel =
     priceSyncStatus?.last_settled_date || audit?.last_settled_date || '—';
   const priceSyncHasError = priceSyncStatus?.last_status === 'ERROR';
@@ -121,7 +120,7 @@ export const HeaderBar: React.FC<Props> = ({
 
   return (
     <header className="border-b border-orange-200/90 bg-gradient-to-b from-orange-50/40 to-white shadow-2xs">
-      {/* Top-Level Prominent Dual Timeframe Switcher Bar (Amazon Orange/Amber & Dark Navy Theme · DAILY <-> KXAMZND | WEEKLY Raw-Sum <-> KXAMZNW) */}
+      {/* Top-Level Prominent Dual Timeframe Switcher Bar (Amazon Orange/Amber & Dark Navy Theme · DAILY + WEEKLY <-> KXAMZNPERP) */}
       <div className="bg-gradient-to-l from-[#131921] via-[#232F3E] to-orange-950 text-slate-100 border-b border-orange-900/70">
         <div className="max-w-[1640px] mx-auto px-4 py-1.5 flex flex-wrap items-center justify-between gap-2">
           <div
@@ -141,12 +140,12 @@ export const HeaderBar: React.FC<Props> = ({
             >
               <CalendarDays className="h-3.5 w-3.5 shrink-0" />
               <span>
-                📅 آمازون روزانه · <span className="font-mono">DAILY</span> (
+                📅 روزانه <span className="font-mono">DAILY</span> (
                 <span dir="ltr" className="font-mono ltr-num">
                   {audit ? `${dailySettled.toLocaleString()} + ${dailyPending}` : 'آماده آپلود'}
-                </span>{' '}
-                {audit ? 'روز ← ' : '← '}
-                <span className="font-mono">{dailySeries}</span>)
+                </span>
+                {audit ? ' روز' : ''} · نقشه ۵روزه ←{' '}
+                <span className="font-mono">{perpTicker}</span>)
               </span>
             </button>
 
@@ -163,12 +162,12 @@ export const HeaderBar: React.FC<Props> = ({
             >
               <CalendarRange className="h-3.5 w-3.5 shrink-0" />
               <span>
-                📆 آمازون هفتگی · <span className="font-mono">WEEKLY</span> جمع خام (
+                📆 هفتگی <span className="font-mono">WEEKLY</span> جمع خام (
                 <span dir="ltr" className="font-mono ltr-num">
-                  {audit ? weeklyTotal.toLocaleString() : 'آماده آپلود'}
-                </span>{' '}
-                {audit ? 'هفته ← ' : '← '}
-                <span className="font-mono">{weeklySeries}</span>)
+                  {audit ? `${weeklyTotal - weeklyPending} + ${weeklyPending}` : 'آماده آپلود'}
+                </span>
+                {audit ? ' هفته' : ''} · ترند هفتگی ←{' '}
+                <span className="font-mono">{perpTicker}</span>)
               </span>
             </button>
           </div>
@@ -204,7 +203,7 @@ export const HeaderBar: React.FC<Props> = ({
             </span>
 
             <span className="hidden xl:inline-flex items-center gap-1 rounded-md bg-orange-950/90 border border-orange-500/50 px-2 py-0.5 text-orange-200 font-extrabold">
-              <span dir="ltr" className="font-mono">AMZN · Amazon</span>
+              <span dir="ltr" className="font-mono">AMZN · KXAMZNPERP</span>
               <span>· آمازون</span>
             </span>
             {isWeekly ? (
@@ -212,15 +211,15 @@ export const HeaderBar: React.FC<Props> = ({
                 <span>افق کامل هفته دوشنبه تا جمعه آمازون · جمع خام بدون ضریب تعطیلات</span>
                 <span className="text-slate-400">|</span>
                 <span dir="ltr" className="font-mono text-orange-300">
-                  P₀ = Week_Open_Price ($2.50 Step)
+                  P₀ = Week_Open_Price ← KXAMZNPERP
                 </span>
               </span>
             ) : (
               <span className="hidden 2xl:inline-flex items-center gap-1.5 rounded-md bg-slate-800/90 border border-slate-700 px-2.5 py-0.5 text-slate-200 font-semibold">
-                <span>افق روزانه سهام آمازون کالشی ($1.00 T-Strike)</span>
+                <span>افق روزانه سهام آمازون · نقشه ۵روزه ۳۲ پترن KXAMZNPERP</span>
                 <span className="text-slate-500">|</span>
                 <span dir="ltr" className="font-mono text-orange-300">
-                  Date &lt; Target · 2-Decimal Precision
+                  Date &lt; Target · 0.02 AMZN · Max 2.5x
                 </span>
               </span>
             )}
@@ -509,7 +508,7 @@ export const HeaderBar: React.FC<Props> = ({
                     </React.Fragment>
                   ))}
                   <span className="text-orange-700 font-extrabold">
-                    MIN-{activeChain?.min_samples ?? 5}
+                    MIN-{activeChain?.min_rows ?? activeChain?.min_samples ?? 5}
                   </span>
                 </>
               ) : (

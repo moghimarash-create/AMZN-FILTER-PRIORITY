@@ -823,14 +823,14 @@ export const App: React.FC = () => {
                     <span>AMZN · Amazon · آمازون (ایزوله ۱۰۰٪ از دیتای طلا و نقره)</span>
                   </span>
                   <span dir="ltr" className="font-mono text-[11px] text-slate-300">
-                    KXAMZND ($1.00) · KXAMZNW ($2.50) · afp Prefix · DRY_RUN Default
+                    KXAMZNPERP (0.02 AMZN · Max 2.5x · No SL) · afp Prefix · DRY_RUN Default
                   </span>
                 </div>
                 <h2 className="text-sm sm:text-base font-extrabold text-white">
                   دیتابیس ۹۴ ستونی سهام آمازون (AMZN) آماده بارگذاری است (فاقد هرگونه دیتای پیش‌فرض طلا یا نقره)
                 </h2>
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  برای فعال‌سازی قیف اولویت ۹۴ ستونی، تابلوی شبیه‌ساز و استرایک‌های کالشی و بک‌تست Walk-Forward آمازون، فایل اکسل آمازون (
+                  برای فعال‌سازی قیف اولویت ۹۴ ستونی، پلی‌بوک ۳۲ پترن هفتگی <span dir="ltr" className="font-mono text-orange-200">KXAMZNPERP</span> و بک‌تست Walk-Forward آمازون، فایل اکسل آمازون (
                   <span dir="ltr" className="font-mono text-orange-200">.xlsx / .csv</span> · بازه معتبر قیمت{' '}
                   <span dir="ltr" className="font-mono text-orange-200">$5..$1000</span> با سقف دیتاست{' '}
                   <span dir="ltr" className="font-mono text-orange-200">$100..$1000</span>) را بارگذاری کنید یا از تنظیمات پروفایل شیت گوگل آمازون را متصل نمایید.

@@ -6,8 +6,10 @@ import {
   CheckCircle2,
   DollarSign,
   ExternalLink,
+  KeyRound,
   Layers,
   Play,
+  Power,
   RefreshCw,
   RotateCcw,
   Shield,
@@ -17,6 +19,7 @@ import {
 import { api } from '../api';
 import {
   AutoPilotExecutionMode,
+  KalshiStatusResponse,
   PerpBlockMode,
   PerpPatternCategory,
   PerpPlaybookSnapshot,
@@ -71,10 +74,17 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
 
   const [uiExecMode, setUiExecMode] = useState<AutoPilotExecutionMode>('DRY_RUN');
+  const [autopilotEnabled, setAutopilotEnabled] = useState<boolean>(false);
   const [confirmLive, setConfirmLive] = useState<boolean>(false);
   const [budgetInput, setBudgetInput] = useState<string>('100');
   const [blockMode, setBlockMode] = useState<PerpBlockMode>('TWO_WAY_FLIP');
   const [zigzagMode, setZigzagMode] = useState<PerpZigzagMode>('WEEKLY_TREND_OPEN');
+
+  const [kalshiStatus, setKalshiStatus] = useState<KalshiStatusResponse | null>(null);
+  const [showKalshiAuthBox, setShowKalshiAuthBox] = useState<boolean>(false);
+  const [apiKeyIdDraft, setApiKeyIdDraft] = useState<string>('');
+  const [privateKeyDraft, setPrivateKeyDraft] = useState<string>('');
+  const [kalshiEnvDraft, setKalshiEnvDraft] = useState<'prod' | 'demo'>('prod');
 
   const fetchPlaybook = useCallback(
     async (opts?: {
@@ -87,18 +97,27 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
       setLoading(true);
       setErrorMsg(null);
       try {
-        const res = await api.getPerpPlaybook({
-          profile_id: profileId,
-          target_date: opts?.dateOverride ?? (targetDate || undefined),
-          block_mode: opts?.modeOverride,
-          zigzag_mode: opts?.zigzagOverride,
-          base_budget_usd: opts?.budgetOverride,
-          force_refresh: opts?.forceRefresh,
-        });
+        const [res, kSt] = await Promise.all([
+          api.getPerpPlaybook({
+            profile_id: profileId,
+            target_date: opts?.dateOverride ?? (targetDate || undefined),
+            block_mode: opts?.modeOverride,
+            zigzag_mode: opts?.zigzagOverride,
+            base_budget_usd: opts?.budgetOverride,
+            force_refresh: opts?.forceRefresh,
+          }),
+          api.getKalshiStatus().catch(() => null),
+        ]);
         setSnapshot(res);
         setBlockMode(res.block_mode);
         setZigzagMode(res.zigzag_mode || res.playbook?.zigzag_mode || 'WEEKLY_TREND_OPEN');
         setBudgetInput(String(res.base_budget_usd));
+        setUiExecMode((res.execution_mode as AutoPilotExecutionMode) || 'DRY_RUN');
+        setAutopilotEnabled(Boolean(res.autopilot_enabled));
+        if (kSt) {
+          setKalshiStatus(kSt);
+          setKalshiEnvDraft(kSt.env || 'prod');
+        }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'خطا در دریافت پلی‌بوک هفتگی KXAMZNPERP');
       } finally {
@@ -111,6 +130,92 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
   useEffect(() => {
     fetchPlaybook();
   }, [fetchPlaybook]);
+
+  const handleToggleAutopilotEnabled = async () => {
+    if (busyAction) return;
+    const nextEnabled = !autopilotEnabled;
+    setBusyAction(true);
+    setErrorMsg(null);
+    setFeedbackMsg(null);
+    try {
+      const res = await api.savePerpConfig({
+        profile_id: profileId,
+        target_date: snapshot?.selected_date || targetDate || undefined,
+        enabled: nextEnabled,
+      });
+      setSnapshot(res.snapshot);
+      setAutopilotEnabled(Boolean(res.config.enabled));
+      setUiExecMode(res.config.execution_mode);
+      setFeedbackMsg(
+        res.config.enabled
+          ? `زمان‌بند خودکار پس‌زمینه KXAMZNPERP در حالت ${res.config.execution_mode} فعال شد.`
+          : 'زمان‌بند خودکار پس‌زمینه KXAMZNPERP خاموش شد.'
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'خطا در تغییر وضعیت اتوپایلوت');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSwitchExecMode = async (nextExecMode: AutoPilotExecutionMode) => {
+    if (nextExecMode === uiExecMode || busyAction) return;
+    setConfirmLive(false);
+    if (nextExecMode === 'LIVE' && !kalshiStatus?.connected && !snapshot?.live_account?.connected) {
+      setUiExecMode('LIVE');
+      setShowKalshiAuthBox(true);
+      setErrorMsg('برای ذخیره حالت LIVE در سرور، ابتدا کلید Kalshi API خود را متصل کنید.');
+      return;
+    }
+    setBusyAction(true);
+    setErrorMsg(null);
+    setFeedbackMsg(null);
+    try {
+      const res = await api.savePerpConfig({
+        profile_id: profileId,
+        target_date: snapshot?.selected_date || targetDate || undefined,
+        execution_mode: nextExecMode,
+      });
+      setSnapshot(res.snapshot);
+      setUiExecMode(res.config.execution_mode);
+      setFeedbackMsg(
+        nextExecMode === 'LIVE'
+          ? 'حالت اجرای سرور روی LIVE (سفارش واقعی KXAMZNPERP با پیشوند afp) ذخیره شد.'
+          : 'حالت اجرای سرور روی DRY_RUN (دفتر کل کاغذی ایمن) ذخیره شد.'
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'خطا در تغییر حالت اجرای سرور');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSaveKalshiCredentials = async () => {
+    if (!apiKeyIdDraft.trim() || !privateKeyDraft.trim()) {
+      setErrorMsg('لطفاً هم API Key ID و هم کلید خصوصی RSA/Ed25519 کالشی را وارد کنید.');
+      return;
+    }
+    setBusyAction(true);
+    setErrorMsg(null);
+    setFeedbackMsg(null);
+    try {
+      const res = await api.saveKalshiConfig({
+        api_key_id: apiKeyIdDraft.trim(),
+        private_key_pem: privateKeyDraft.trim(),
+        env: kalshiEnvDraft,
+        test_connection: true,
+      });
+      setKalshiStatus(res.status);
+      setApiKeyIdDraft('');
+      setPrivateKeyDraft('');
+      setFeedbackMsg(res.message);
+      await fetchPlaybook({ forceRefresh: true });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'خطا در اتصال کلید Kalshi API');
+    } finally {
+      setBusyAction(false);
+    }
+  };
 
   const handleSwitchBlockMode = async (nextMode: PerpBlockMode) => {
     if (nextMode === blockMode || busyAction) return;
@@ -260,6 +365,7 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
   const pb = snapshot?.playbook;
   const quote = snapshot?.quote;
   const ledger = snapshot?.paper_ledger;
+  const liveAcct = snapshot?.live_account;
   const delta = snapshot?.delta_preview;
   const activeDay = pb?.active_day_plan;
   const weeklySig = snapshot?.weekly_tie_signal;
@@ -322,11 +428,46 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
       icon={<Shield className="h-4 w-4 text-orange-600" />}
       summaryPills={summaryPills}
       headerRight={
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            data-testid="perp-autopilot-master-pill"
+            disabled={busyAction}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleToggleAutopilotEnabled();
+            }}
+            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-extrabold transition ${
+              autopilotEnabled
+                ? 'border-emerald-400 bg-emerald-600 text-white'
+                : 'border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+            title="روشن/خاموش زمان‌بند خودکار پس‌زمینه KXAMZNPERP (همگام با تب ۵)"
+          >
+            <Power className="h-3 w-3" />
+            <span>اتوپایلوت: {autopilotEnabled ? `روشن (${uiExecMode})` : 'خاموش'}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="perp-kalshi-key-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowKalshiAuthBox((v) => !v);
+            }}
+            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-bold ${
+              kalshiStatus?.connected || liveAcct?.connected
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <KeyRound className="h-3 w-3" />
+            <span>{kalshiStatus?.connected || liveAcct?.connected ? 'Kalshi متصل ✓' : 'کلید Kalshi API'}</span>
+          </button>
           <a
             href={quote?.kalshi_url || 'https://kalshi.com/perps/kxamznperp'}
             target="_blank"
             rel="noreferrer"
+            onClick={(e) => e.stopPropagation()}
             className="inline-flex items-center gap-1 rounded border border-orange-300 bg-orange-50 hover:bg-orange-100 px-2 py-0.5 text-[11px] font-mono font-bold text-orange-950"
           >
             <span>KXAMZNPERP</span>
@@ -334,7 +475,10 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
           </a>
           <button
             type="button"
-            onClick={() => fetchPlaybook({ forceRefresh: true })}
+            onClick={(e) => {
+              e.stopPropagation();
+              fetchPlaybook({ forceRefresh: true });
+            }}
             disabled={loading || busyAction}
             className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white hover:bg-slate-50 px-2 py-0.5 text-[11px] font-bold text-slate-700 disabled:opacity-50"
           >
@@ -346,6 +490,60 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
       bodyClassName="p-3.5 border-t border-orange-200 bg-gradient-to-b from-orange-50/40 via-white to-slate-50/50"
     >
       <div data-testid="kxamznperp-playbook-panel" className="flex flex-col gap-3 text-xs">
+        {showKalshiAuthBox && (
+          <div
+            data-testid="perp-kalshi-auth-drawer"
+            className="rounded-xl border border-indigo-300 bg-indigo-50/60 p-3 flex flex-col gap-2"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-extrabold text-indigo-950 flex items-center gap-1.5">
+                <KeyRound className="h-3.5 w-3.5 text-indigo-700" />
+                <span>اتصال حساب رسمی Kalshi Trade / Margin API v2 (ایزوله با پیشوند afp روی KXAMZNPERP)</span>
+              </span>
+              <span className="font-mono text-[11px] font-bold text-slate-700" dir="ltr">
+                {kalshiStatus?.connected
+                  ? `CONNECTED · ${kalshiStatus.env.toUpperCase()} (${kalshiStatus.masked_key_id || kalshiStatus.key_type})`
+                  : 'NOT CONNECTED (DRY_RUN Active)'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
+              <select
+                value={kalshiEnvDraft}
+                onChange={(e) => setKalshiEnvDraft(e.target.value as 'prod' | 'demo')}
+                className="md:col-span-2 h-8 rounded-md border border-slate-300 bg-white px-2 font-mono text-xs font-bold"
+                dir="ltr"
+              >
+                <option value="prod">PROD (Live)</option>
+                <option value="demo">DEMO</option>
+              </select>
+              <input
+                type="text"
+                dir="ltr"
+                value={apiKeyIdDraft}
+                onChange={(e) => setApiKeyIdDraft(e.target.value)}
+                placeholder="Kalshi API Key ID"
+                className="md:col-span-4 h-8 rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
+              />
+              <textarea
+                dir="ltr"
+                rows={1}
+                value={privateKeyDraft}
+                onChange={(e) => setPrivateKeyDraft(e.target.value)}
+                placeholder="-----BEGIN RSA PRIVATE KEY----- ..."
+                className="md:col-span-4 min-h-[32px] rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+              />
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={handleSaveKalshiCredentials}
+                className="md:col-span-2 h-8 rounded-md bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-extrabold disabled:opacity-50"
+              >
+                ذخیره و تست کلید
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Top Controls Row: Quote + Category 2/3 Mode Switches + Base Margin Budget + Safe DRY-RUN / LIVE Toggle */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-stretch">
           {/* 1. Live KXAMZNPERP Quote Box */}
@@ -543,15 +741,13 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
             </div>
 
             <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-slate-100">
-              <span className="text-[11px] font-bold text-slate-600">حالت اجرا:</span>
+              <span className="text-[11px] font-bold text-slate-600">حالت اجرای سرور:</span>
               <div className="inline-flex rounded-lg border border-slate-300 p-0.5 bg-slate-100">
                 <button
                   type="button"
                   data-testid="perp-exec-mode-dry-run"
-                  onClick={() => {
-                    setUiExecMode('DRY_RUN');
-                    setConfirmLive(false);
-                  }}
+                  disabled={busyAction}
+                  onClick={() => handleSwitchExecMode('DRY_RUN')}
                   className={`px-2.5 py-1 rounded-md font-mono text-[11px] font-extrabold transition ${
                     uiExecMode === 'DRY_RUN'
                       ? 'bg-emerald-600 text-white shadow-2xs'
@@ -563,7 +759,8 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
                 <button
                   type="button"
                   data-testid="perp-exec-mode-live"
-                  onClick={() => setUiExecMode('LIVE')}
+                  disabled={busyAction}
+                  onClick={() => handleSwitchExecMode('LIVE')}
                   className={`px-2.5 py-1 rounded-md font-mono text-[11px] font-extrabold transition ${
                     uiExecMode === 'LIVE'
                       ? 'bg-rose-600 text-white shadow-2xs'
@@ -1001,6 +1198,47 @@ export const PerpPlaybookPanel: React.FC<Props> = ({
                     </span>
                   </div>
                 )}
+
+                {/* Live KXAMZNPERP Margin Account Position Strip (Single Source of Truth) */}
+                <div
+                  data-testid="perp-live-account-strip"
+                  className="rounded-lg border border-slate-200 bg-slate-50/90 px-2.5 py-1.5 text-[11px] flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="font-extrabold text-slate-800">
+                    پوزیشن زنده حساب کالشی (<span className="font-mono">KXAMZNPERP</span>):
+                  </span>
+                  {liveAcct?.connected && liveAcct.margin_enabled ? (
+                    <div className="flex flex-wrap items-center gap-2 font-mono" dir="ltr">
+                      <span className="font-black text-slate-950">
+                        Ctrs: {formatSignedContracts(liveAcct.current_contracts)}
+                      </span>
+                      <span className="text-slate-400">|</span>
+                      <span className="text-slate-700">
+                        Eq: ${(liveAcct.account_equity_usd ?? 0).toFixed(2)}
+                      </span>
+                      <span className="text-slate-400">|</span>
+                      <span
+                        className={
+                          liveAcct.unrealized_pnl_usd >= 0
+                            ? 'text-emerald-700 font-bold'
+                            : 'text-rose-600 font-bold'
+                        }
+                      >
+                        uPnL: {formatSignedUsd(liveAcct.unrealized_pnl_usd)}
+                      </span>
+                      <span className="text-slate-400">|</span>
+                      <span className="text-indigo-800 font-bold">
+                        afp Resting: {liveAcct.resting_orders?.length ?? 0}
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="text-slate-500 font-semibold">
+                      {liveAcct?.connected
+                        ? 'Margin غیرفعال یا در حال بررسی'
+                        : 'کلید LIVE متصل نیست (اجرا روی دفتر کاغذی DRY_RUN)'}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
           </>

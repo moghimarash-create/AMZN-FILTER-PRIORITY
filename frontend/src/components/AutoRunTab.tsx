@@ -13,7 +13,6 @@ import {
 } from 'lucide-react';
 import { AutoRunResponse, KalshiScalingMode, TimeframeMode } from '../types';
 import { CollapsibleBox } from './CollapsibleBox';
-import { KalshiTargetLadderPanel } from './KalshiTargetLadderPanel';
 import { PerpPlaybookPanel } from './PerpPlaybookPanel';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
@@ -304,7 +303,7 @@ export const AutoRunTab: React.FC<Props> = ({
                         {m.applied_preview}
                       </td>
                       <td className="px-3 py-2 text-center font-mono text-[11px] text-slate-600" dir="ltr">
-                        min={m.min_samples} · {m.order_mode}
+                        min={m.min_rows ?? m.min_samples} · {m.order_mode}
                       </td>
                       <td className="px-3 py-2 text-center">
                         <div className="inline-flex items-center gap-1.5">
@@ -414,25 +413,147 @@ export const AutoRunTab: React.FC<Props> = ({
         )}
       </CollapsibleBox>
 
-      {/* Box 2: Collapsible Kalshi 17:00 ET Barbell Targets, Live Board & Blotter */}
-      <KalshiTargetLadderPanel
-        kalshi={data?.kalshi_targets}
-        profileId={data?.profile_id}
-        chainId={activeChainId}
-        timeframe={timeframe}
-        onSwitchTimeframe={onSwitchTimeframe}
-        sourceMode="auto"
-        collapsible
-        defaultExpanded={true}
-        storageKeyPrefix="tab2_kalshi"
-        customBasePrice={customBasePrice}
-        onChangeCustomBasePrice={onChangeCustomBasePrice}
-        scalingMode={scalingMode}
-        onChangeScalingMode={onChangeScalingMode}
-        strikeStep={strikeStep}
-        onChangeStrikeStep={onChangeStrikeStep}
-        onSelectRefDate={onChangeTargetDate}
-      />
+      {/* Box 2: Clean Empirical Price Projections (P0 / TP1 / TP2 / TP3 / Adverse) Referenced to KXAMZNPERP */}
+      {data?.kalshi_targets && (
+        <CollapsibleBox
+          storageKey="tab2_amzn_empirical_projections"
+          defaultExpanded={false}
+          title={
+            <>
+              مرجع تحلیلی دامنه قیمتی همزادهای اکسل آمازون (<span className="font-mono">P₀ / TP1..TP3</span> ←{' '}
+              <span className="font-mono text-orange-700">KXAMZNPERP</span>)
+            </>
+          }
+          icon={<Scale className="h-3.5 w-3.5 text-orange-600" />}
+          summaryPills={
+            <>
+              <span dir="ltr" className="rounded bg-slate-900 text-orange-300 px-2 py-0.5 font-mono font-extrabold">
+                P₀ ${formatPrice(effectiveP0)}
+              </span>
+              {data.kalshi_targets.tp1 && (
+                <span dir="ltr" className="rounded bg-teal-50 border border-teal-300 text-teal-950 px-2 py-0.5 font-mono font-bold">
+                  TP1 ${formatPrice(data.kalshi_targets.tp1.price)}
+                </span>
+              )}
+              {data.kalshi_targets.tp2 && (
+                <span dir="ltr" className="rounded bg-emerald-50 border border-emerald-300 text-emerald-950 px-2 py-0.5 font-mono font-bold">
+                  TP2 ${formatPrice(data.kalshi_targets.tp2.price)}
+                </span>
+              )}
+              <span className="rounded bg-orange-50 border border-orange-300 text-orange-950 px-2 py-0.5 font-bold">
+                اجرای معاملات منحصراً در پنل KXAMZNPERP بالا (بدون استاپ‌لاس · ۰.۰۲ سهم)
+              </span>
+            </>
+          }
+          bodyClassName="p-3.5 border-t border-slate-200 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-bold text-slate-700">قیمت پایه مرجع سهم (P₀ $):</span>
+              <input
+                type="number"
+                step="0.01"
+                dir="ltr"
+                value={customBasePrice ?? ''}
+                placeholder={data.kalshi_targets.base_price.toFixed(2)}
+                onChange={(e) => {
+                  if (!onChangeCustomBasePrice) return;
+                  const v = e.target.value.trim();
+                  onChangeCustomBasePrice(v === '' ? null : Number(v));
+                }}
+                className="h-7 w-28 rounded border border-slate-300 px-2 font-mono text-xs font-extrabold text-slate-900"
+              />
+              {customBasePrice !== null && onChangeCustomBasePrice && (
+                <button
+                  type="button"
+                  onClick={() => onChangeCustomBasePrice(null)}
+                  className="h-7 px-2 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 text-[11px] font-bold text-slate-700"
+                >
+                  بازگشت به P₀ پیش‌فرض
+                </button>
+              )}
+            </div>
+            {onChangeScalingMode && (
+              <div className="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => onChangeScalingMode('pct')}
+                  className={`px-2.5 py-0.5 rounded font-bold ${
+                    scalingMode === 'pct' ? 'bg-slate-900 text-orange-300' : 'text-slate-600'
+                  }`}
+                >
+                  مقیاس درصدی (%)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeScalingMode('dollar')}
+                  className={`px-2.5 py-0.5 rounded font-bold ${
+                    scalingMode === 'dollar' ? 'bg-slate-900 text-orange-300' : 'text-slate-600'
+                  }`}
+                >
+                  مقیاس دلاری ($)
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5 text-xs">
+            <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-3">
+              <div className="font-extrabold text-teal-950">TP1 · چارک اول هم‌جهت (P25)</div>
+              <div dir="ltr" className="font-mono text-base font-black text-slate-950 mt-1">
+                {data.kalshi_targets.tp1 ? `$${formatPrice(data.kalshi_targets.tp1.price)}` : '—'}
+              </div>
+              {data.kalshi_targets.tp1 && (
+                <div dir="ltr" className="font-mono text-[11px] text-teal-800">
+                  {data.kalshi_targets.tp1.delta >= 0 ? '+' : ''}
+                  {data.kalshi_targets.tp1.delta.toFixed(2)}$ ({data.kalshi_targets.tp1.pct >= 0 ? '+' : ''}
+                  {data.kalshi_targets.tp1.pct.toFixed(2)}%)
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3">
+              <div className="font-extrabold text-emerald-950">TP2 · میانه هم‌جهت (P50)</div>
+              <div dir="ltr" className="font-mono text-base font-black text-slate-950 mt-1">
+                {data.kalshi_targets.tp2 ? `$${formatPrice(data.kalshi_targets.tp2.price)}` : '—'}
+              </div>
+              {data.kalshi_targets.tp2 && (
+                <div dir="ltr" className="font-mono text-[11px] text-emerald-800">
+                  {data.kalshi_targets.tp2.delta >= 0 ? '+' : ''}
+                  {data.kalshi_targets.tp2.delta.toFixed(2)}$ ({data.kalshi_targets.tp2.pct >= 0 ? '+' : ''}
+                  {data.kalshi_targets.tp2.pct.toFixed(2)}%)
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3">
+              <div className="font-extrabold text-amber-950">TP3 · چارک سوم هم‌جهت (P75)</div>
+              <div dir="ltr" className="font-mono text-base font-black text-slate-950 mt-1">
+                {data.kalshi_targets.tp3 ? `$${formatPrice(data.kalshi_targets.tp3.price)}` : '—'}
+              </div>
+              {data.kalshi_targets.tp3 && (
+                <div dir="ltr" className="font-mono text-[11px] text-amber-800">
+                  {data.kalshi_targets.tp3.delta >= 0 ? '+' : ''}
+                  {data.kalshi_targets.tp3.delta.toFixed(2)}$ ({data.kalshi_targets.tp3.pct >= 0 ? '+' : ''}
+                  {data.kalshi_targets.tp3.pct.toFixed(2)}%)
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-3">
+              <div className="font-extrabold text-rose-950">نوسان خلاف‌جهت تاریخی (Adverse P75)</div>
+              <div dir="ltr" className="font-mono text-base font-black text-slate-950 mt-1">
+                {data.kalshi_targets.adverse_bound
+                  ? `$${formatPrice(data.kalshi_targets.adverse_bound.price)}`
+                  : '—'}
+              </div>
+              <div className="text-[10px] text-rose-800 mt-0.5 font-bold">
+                فقط مرجع آماری (استاپ‌لاس KXAMZNPERP مطلقاً صفر است)
+              </div>
+            </div>
+          </div>
+        </CollapsibleBox>
+      )}
 
       {/* Box 3: Collapsible Exact Surviving Excel Rows (with Overlap 1..5 & Projected_Close columns) */}
       <CollapsibleBox

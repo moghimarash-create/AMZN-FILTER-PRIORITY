@@ -573,8 +573,8 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
             <CalendarDays className="h-4 w-4 text-cyan-700" />
             <span>
               {isWeekly
-                ? 'کارنامه هفته‌های جمع خام و هفته‌های آینده (Walk-Forward Week_End < Target ↔ KXAMZNW)'
-                : 'کارنامه هفته‌به‌هفته و روزبه‌روز آمازون (Walk-Forward Date < Target)'}
+                ? 'کارنامه هفته‌های جمع خام و هفته‌های آینده (Walk-Forward Week_End < Target ← KXAMZNPERP)'
+                : 'کارنامه هفته‌به‌هفته و روزبه‌روز آمازون (Walk-Forward Date < Target ← KXAMZNPERP)'}
             </span>
           </div>
 
@@ -744,8 +744,8 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
           icon={<Clock className="h-4 w-4 text-sky-700" />}
           title={
             isWeekly
-              ? `جدول ${pendingCount} هفته آینده PENDING (سیگنال پیش‌بینی KXAMZNW)`
-              : `جدول روزهای آینده PENDING (سیگنال پیش‌بینی KXAMZND)`
+              ? `جدول ${pendingCount} هفته آینده PENDING (ترند هفتگی ← KXAMZNPERP)`
+              : `جدول روزهای آینده PENDING (نقشه ۵روزه ← KXAMZNPERP)`
           }
           summaryPills={
             summary ? (

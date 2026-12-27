@@ -35,8 +35,8 @@ export const ProfileSettingsModal: React.FC<Props> = ({
   const [symbol, setSymbol] = useState('');
   const [sheetUrl, setSheetUrl] = useState('');
   const [sheetTab, setSheetTab] = useState('');
-  const [kalshiDailySeries, setKalshiDailySeries] = useState('KXAMZND');
-  const [kalshiWeeklySeries, setKalshiWeeklySeries] = useState('KXAMZNW');
+  const [kalshiDailySeries, setKalshiDailySeries] = useState('KXAMZNPERP');
+  const [kalshiWeeklySeries, setKalshiWeeklySeries] = useState('KXAMZNPERP');
   const [autoSync, setAutoSync] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
@@ -132,7 +132,7 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                         {p.has_parquet ? 'Parquet Ready' : 'آماده آپلود XLSX آمازون'}
                       </span>
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 border border-orange-300 text-orange-950 font-mono font-bold ltr-num">
-                        Kalshi: {p.kalshi_daily_series || 'KXAMZND'} / {p.kalshi_weekly_series || 'KXAMZNW'}
+                        Kalshi Perp: KXAMZNPERP (afp)
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-500 ltr-num truncate max-w-md">
@@ -211,14 +211,14 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                 type="text"
                 value={kalshiDailySeries}
                 onChange={(e) => setKalshiDailySeries(e.target.value)}
-                placeholder="سری روزانه کالشی (KXAMZND)"
+                placeholder="قرارداد دائمی کالشی (KXAMZNPERP)"
                 className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-orange-500"
               />
               <input
                 type="text"
                 value={kalshiWeeklySeries}
                 onChange={(e) => setKalshiWeeklySeries(e.target.value)}
-                placeholder="سری هفتگی کالشی (KXAMZNW)"
+                placeholder="تیکر مرجع هفتگی پرپ (KXAMZNPERP)"
                 className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-orange-500"
               />
             </div>

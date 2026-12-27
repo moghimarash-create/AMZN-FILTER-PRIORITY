@@ -1,8 +1,8 @@
 """
-100% Autonomous Background AutoPilot Scheduler & Daily Position Report Journal for SILVER-FILTER-PRIORITY.
+100% Autonomous Background AutoPilot Scheduler & Position Report Journal for AMZN-FILTER-PRIORITY (KXAMZNPERP).
 
 Zero External Coupling · Strict Walk-Forward (`Date < Target` / `Week_End_Date < Target`) ·
-Atomic Persistent Storage on `/app/data` (`autopilot_config.json` & `daily_position_reports.json`).
+Atomic Persistent Storage on `/app/data` (`autopilot_config.json`, `paper_perp_ledger.json` & `daily_position_reports.json`).
 """
 from __future__ import annotations
 
@@ -25,18 +25,23 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from .asset_config import (
+    ACTIVE_EXECUTION_TICKER,
     ALLOWED_SERIES_PREFIXES,
+    CLIENT_ORDER_ID_PREFIX,
     DAILY_SERIES_TICKER,
     DEFAULT_ATR_14D_USD,
     MAX_ATR_14D_USD,
     MIN_ATR_14D_USD,
     PERP_DEFAULT_CONTRACT_SIZE,
     PERP_DEFAULT_MIN_QTY,
+    PERP_MAKER_FEE_RATE,
     PERP_MARKET_TICKER,
     PERP_MAX_SAFE_LEVERAGE,
     PRICE_DECIMALS,
     WEEKLY_SERIES_TICKER,
     assert_silver_ticker_isolation,
+    has_amzn_afp_client_order_id,
+    is_amzn_perp_ticker,
     is_forbidden_foreign_client_order_id,
     is_silver_series_ticker,
 )
@@ -74,6 +79,7 @@ from .perp_playbook import (
     compute_perp_delta_rebalance,
     normalize_block_mode,
     normalize_zigzag_mode,
+    sign_to_position_label,
 )
 from .price_updater import is_us_cme_holiday_candidate
 from .smart_narrowing import SmartNarrowingEngine
@@ -81,6 +87,9 @@ from .storage import StorageManager
 
 NY_TZ = ZoneInfo("America/New_York")
 LOCKED_TONIGHT_TARGET_DATE = "2026-12-22"
+PERP_AUTOPILOT_BADGE_FA = (
+    "⚡ پلی‌بوک ۳۲ پترن ثابت هفتگی KXAMZNPERP (بدون استاپ‌لاس · سقف ۲.۵x · ۰.۰۲ سهم)"
+)
 
 CONSENSUS_LEVEL_RANK: Dict[str, int] = {
     "ANY": 0,
@@ -306,6 +315,7 @@ class AutoPilotScheduler:
         self.config_file = self.data_dir / "autopilot_config.json"
         self.reports_file = self.data_dir / "daily_position_reports.json"
         self.anchors_file = self.data_dir / "daily_anchors.json"
+        self.live_perp_state_file = self.data_dir / "live_perp_target_state.json"
         self.perp_ledger = PaperPerpLedger(self.data_dir)
 
         self._file_lock = threading.RLock()
@@ -322,10 +332,27 @@ class AutoPilotScheduler:
         self._last_cycle_summary: Optional[Dict[str, Any]] = None
         self._last_auto_sync_et_date: Optional[str] = None
         self._last_phase2_telemetry: Optional[Dict[str, Any]] = None
+        self._last_perp_telemetry: Optional[Dict[str, Any]] = None
         self._recent_events: List[Dict[str, Any]] = []
 
         # Ensure safe default files exist atomically & perform one-time non-destructive migrations
         self._ensure_initialized()
+
+    def _load_live_perp_target_state(self) -> Dict[str, Any]:
+        with self._file_lock:
+            if self.live_perp_state_file.exists():
+                try:
+                    with open(self.live_perp_state_file, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        return loaded
+                except Exception:
+                    pass
+            return {}
+
+    def _save_live_perp_target_state(self, state: Dict[str, Any]) -> None:
+        with self._file_lock:
+            _atomic_write_json(self.live_perp_state_file, state)
 
     def _ensure_initialized(self) -> None:
         with self._file_lock:
@@ -527,14 +554,14 @@ class AutoPilotScheduler:
                 else 100.0
             )
         except (TypeError, ValueError):
-            raise ValueError("سقف بودجه دلاری هفتگی (KXAMZNW) باید عدد معتبر باشد.")
+            raise ValueError("سقف بودجه دلاری هفتگی (KXAMZNPERP) باید عدد معتبر باشد.")
         if (
             math.isnan(weekly_max_budget)
             or math.isinf(weekly_max_budget)
             or weekly_max_budget < 1.0
             or weekly_max_budget > 100000.0
         ):
-            raise ValueError("سقف بودجه دلاری هفتگی (KXAMZNW) باید حداقل ۱ دلار باشد.")
+            raise ValueError("سقف بودجه دلاری هفتگی (KXAMZNPERP) باید حداقل ۱ دلار باشد.")
 
         try:
             t1_weight = float(
@@ -1156,6 +1183,7 @@ class AutoPilotScheduler:
                 cand_prefixes = [
                     str(prof.get("kalshi_daily_series") or DAILY_SERIES_TICKER),
                     str(prof.get("kalshi_weekly_series") or WEEKLY_SERIES_TICKER),
+                    PERP_MARKET_TICKER,
                 ]
                 prefixes = [p for p in cand_prefixes if is_silver_series_ticker(p, extra_allowed_prefixes=[p])] or list(ALLOWED_SERIES_PREFIXES)
             except Exception:
@@ -1174,6 +1202,8 @@ class AutoPilotScheduler:
             live_resting_ids: Optional[set[str]] = None
             live_resting_orders_cache: Optional[List[Dict[str, Any]]] = None
             live_positions_by_ticker: Dict[str, Dict[str, Any]] = {}
+            perp_quote_cache: Optional[Dict[str, Any]] = None
+            perp_live_acct_cache: Optional[Dict[str, Any]] = None
 
             checked_open = 0
             updated_cnt = 0
@@ -1195,6 +1225,46 @@ class AutoPilotScheduler:
                 rep_changed = False
                 exec_mode = str(rep.get("execution_mode") or "DRY_RUN").upper()
                 t_date = str(rep.get("target_date") or "")
+
+                if is_amzn_perp_ticker(rep_ev_check) or rep.get("strategy_id") == PLAYBOOK_STRATEGY_ID:
+                    if perp_quote_cache is None:
+                        fb_px = max(settled_map.values()) if settled_map else 0.0
+                        if settled_map:
+                            latest_d = max(settled_map.keys())
+                            fb_px = float(settled_map[latest_d] or 0.0)
+                        perp_quote_cache = self.kalshi_manager.fetch_perp_market_snapshot(
+                            fallback_share_price=fb_px,
+                            fallback_source="EXCEL_PARQUET_P0" if fb_px > 0 else "UNAVAILABLE",
+                            force_refresh=False,
+                        )
+                    sh_now = float((perp_quote_cache or {}).get("share_price_usd") or 0.0)
+                    c_sz = float((perp_quote_cache or {}).get("contract_size") or PERP_DEFAULT_CONTRACT_SIZE)
+                    c_px_now = float((perp_quote_cache or {}).get("contract_mark_price") or (sh_now * c_sz))
+                    if exec_mode == "DRY_RUN":
+                        p_snap = self.perp_ledger.snapshot_with_mark(
+                            share_price_usd=sh_now,
+                            base_budget_usd=float(self.get_config().get("perp_base_budget_usd") or 100.0),
+                            contract_size=c_sz,
+                            contract_price_usd=c_px_now if c_px_now > 0 else None,
+                        )
+                        unrl_p = _clean_num(p_snap.get("unrealized_pnl_usd"), 0.0, 2)
+                        notional_p = _clean_num(p_snap.get("notional_usd"), 0.0, 2)
+                    else:
+                        if perp_live_acct_cache is None:
+                            perp_live_acct_cache = self.kalshi_manager.fetch_perp_account_state()
+                        unrl_p = _clean_num((perp_live_acct_cache or {}).get("unrealized_pnl_usd"), 0.0, 2)
+                        live_cnt_abs = abs(float((perp_live_acct_cache or {}).get("current_contracts") or 0.0))
+                        notional_p = round(live_cnt_abs * c_px_now, 2) if c_px_now > 0 else _clean_num(rep.get("open_exposure_usd"), 0.0, 2)
+                    if rep.get("unrealized_pnl_usd") != unrl_p or rep.get("open_exposure_usd") != notional_p:
+                        rep["unrealized_pnl_usd"] = unrl_p
+                        rep["net_pnl_usd"] = round(_clean_num(rep.get("realized_pnl_usd"), 0.0, 2) + unrl_p, 2)
+                        rep["open_exposure_usd"] = notional_p
+                        cost_b = max(0.01, _clean_num(rep.get("total_cost_usd"), 0.0, 2))
+                        rep["roi_pct"] = round((rep["net_pnl_usd"] / cost_b) * 100.0, 2)
+                        rep["updated_at_utc"] = now_iso
+                        rep["updated_at_et"] = now_et_str
+                        updated_cnt += 1
+                    continue
 
                 if exec_mode == "LIVE" and live_resting_ids is None:
                     try:
@@ -2370,7 +2440,147 @@ class AutoPilotScheduler:
 
         return None, None, f"رویداد باز هفتگی {w_series} منطبق با هفته PENDING دیتاست یافت نشد."
 
-    # ---- Full Synchronous Cycle (`run_once_sync`) ----
+    def _resolve_perp_session_window(
+        self,
+        *,
+        dt_now: datetime.datetime,
+        audit: Optional[Dict[str, Any]] = None,
+        ignore_time_window: bool = False,
+        poll_interval_sec: int = 60,
+    ) -> Dict[str, Any]:
+        """
+        Deterministic `KXAMZNPERP` trading & evaluation window resolver in `America/New_York` (`ET`):
+        - `KXAMZNPERP` trades Sunday `18:00 ET` through Friday `17:00 ET`.
+        - Evaluation runs after `18:05 ET` Sunday–Thursday (for next trading day), at `09:35 ET` morning
+          check Monday–Friday, and across periodic open-session ticks (`00:00..16:59 ET` Mon–Fri, `18:05..23:59 ET` Sun–Thu).
+        - Strictly sends ZERO orders on full US market holidays, Saturday, Sunday `< 18:00 ET`, Friday `>= 17:00 ET`,
+          or during the daily `17:00..18:04 ET` close/reopen stabilization buffer.
+        """
+        now_et_dt = dt_now.astimezone(NY_TZ)
+        wd = now_et_dt.weekday()  # 0=Mon .. 4=Fri, 5=Sat, 6=Sun
+        mins = now_et_dt.hour * 60 + now_et_dt.minute
+
+        audit_dates_list: List[Dict[str, Any]] = list((audit or {}).get("dates") or [])
+        audit_by_date: Dict[str, Dict[str, Any]] = {str(r.get("date")): r for r in audit_dates_list if r.get("date")}
+        min_audit_d = str((audit or {}).get("min_date") or (audit_dates_list[0]["date"] if audit_dates_list else ""))
+        max_audit_d = str((audit or {}).get("max_date") or (audit_dates_list[-1]["date"] if audit_dates_list else ""))
+
+        def _is_full_market_holiday(d_obj: datetime.date) -> bool:
+            if d_obj.weekday() >= 5:
+                return False
+            d_iso = d_obj.isoformat()
+            if audit_by_date:
+                row_meta = audit_by_date.get(d_iso)
+                if row_meta is not None:
+                    act_d = str(row_meta.get("actual_dir") or "").strip().upper()
+                    if act_d in ("UP", "DOWN"):
+                        return False
+                    return bool(is_us_cme_holiday_candidate(d_obj))
+                if min_audit_d and max_audit_d and (min_audit_d <= d_iso <= max_audit_d):
+                    return True
+            return bool(is_us_cme_holiday_candidate(d_obj))
+
+        market_open = False
+        in_eval_window = False
+        skip_action: Optional[str] = None
+        if wd == 5:
+            active_date_obj = now_et_dt.date() + datetime.timedelta(days=2)
+            window_slot = "WEEKEND_CLOSED_SATURDAY"
+            skip_action = "MARKET_CLOSED_WEEKEND"
+            reason_fa = "بازار پرپ KXAMZNPERP در روز شنبه بسته است (بازگشایی یکشنبه ۱۸:۰۰ ET)."
+        elif wd == 6 and mins < 18 * 60:
+            active_date_obj = now_et_dt.date() + datetime.timedelta(days=1)
+            window_slot = "WEEKEND_PRE_1800_ET"
+            skip_action = "MARKET_CLOSED_WEEKEND"
+            reason_fa = "بازار پرپ KXAMZNPERP تا ساعت ۱۸:۰۰ ET یکشنبه بسته است."
+        elif wd == 4 and mins >= 17 * 60:
+            active_date_obj = now_et_dt.date() + datetime.timedelta(days=3)
+            window_slot = "WEEKEND_CLOSED_FRI_1700_ET"
+            skip_action = "MARKET_CLOSED_WEEKEND"
+            reason_fa = "سشن هفتگی KXAMZNPERP در ساعت ۱۷:۰۰ ET جمعه پایان یافته است (بازگشایی یکشنبه ۱۸:۰۰ ET)."
+        elif wd == 6 and mins < 18 * 60 + 5:
+            market_open = True
+            active_date_obj = now_et_dt.date() + datetime.timedelta(days=1)
+            window_slot = "OPEN_STABILIZATION_1800_1805_ET"
+            skip_action = "WAITING_FOR_1805_ET"
+            reason_fa = "سشن یکشنبه ۱۸:۰۰ ET باز شد؛ در انتظار تثبیت مظنه تا ۱۸:۰۵ ET."
+        elif wd in (0, 1, 2, 3) and (17 * 60 <= mins < 18 * 60 + 5):
+            market_open = bool(mins >= 18 * 60)
+            active_date_obj = now_et_dt.date() + datetime.timedelta(days=1)
+            window_slot = "DAILY_ROLLOVER_1700_1805_ET"
+            skip_action = "WAITING_FOR_1805_ET"
+            reason_fa = "وقفه تسویه روزانه ۱۷:۰۰ تا بازگشایی سشن جدید ۱۸:۰۵ ET."
+        elif wd in (6, 0, 1, 2, 3) and mins >= 18 * 60 + 5:
+            market_open = True
+            in_eval_window = True
+            active_date_obj = now_et_dt.date() + datetime.timedelta(days=1)
+            window_slot = "EVENING_OPEN_1805_ET" if mins < 19 * 60 else "EVENING_PERIODIC_MONITOR_ET"
+            reason_fa = f"سشن شبانه پس از ۱۸:۰۵ ET فعال برای روز معاملاتی {active_date_obj.isoformat()}."
+        else:
+            market_open = True
+            in_eval_window = True
+            active_date_obj = now_et_dt.date()
+            window_slot = "MORNING_CHECK_0935_ET" if (9 * 60 + 35 <= mins < 10 * 60 + 15) else "PERIODIC_MONITOR_ET"
+            reason_fa = (
+                "پنجره بررسی صبح بازار ۰۹:۳۵ ET فعال است."
+                if window_slot == "MORNING_CHECK_0935_ET"
+                else "چرخه نظارتی دوره‌ای سشن روزانه KXAMZNPERP فعال است."
+            )
+
+        is_holiday = _is_full_market_holiday(active_date_obj)
+        if is_holiday:
+            in_eval_window = False
+            skip_action = "SKIP_MARKET_HOLIDAY"
+            reason_fa = (
+                f"روز تعطیل کامل بورس آمریکا ({active_date_obj.isoformat()})؛ "
+                f"هیچ سفارشی روی {PERP_MARKET_TICKER} ارسال نمی‌شود."
+            )
+
+        active_date_iso = active_date_obj.isoformat()
+        can_evaluate = bool(ignore_time_window or (market_open and in_eval_window and not is_holiday))
+        eval_target_date = active_date_iso
+        if ignore_time_window and (not market_open or is_holiday or (audit_by_date and active_date_iso not in audit_by_date)):
+            if not is_holiday and (not audit_by_date or active_date_iso in audit_by_date):
+                eval_target_date = active_date_iso
+            else:
+                eval_target_date = str(
+                    (audit or {}).get("first_pending_date")
+                    or (audit or {}).get("last_settled_date")
+                    or active_date_iso
+                )
+
+        if in_eval_window and not is_holiday:
+            next_dt_utc = dt_now + datetime.timedelta(seconds=max(5, int(poll_interval_sec or 60)))
+        else:
+            next_dt_utc = dt_now + datetime.timedelta(seconds=max(5, int(poll_interval_sec or 60)))
+            for off_d in range(0, 8):
+                cand_d = now_et_dt.date() + datetime.timedelta(days=off_d)
+                if cand_d.weekday() not in (6, 0, 1, 2, 3):
+                    continue
+                cand_et = datetime.datetime(cand_d.year, cand_d.month, cand_d.day, 18, 5, 0, tzinfo=NY_TZ)
+                if cand_et <= now_et_dt:
+                    continue
+                nxt_td = cand_d + datetime.timedelta(days=1)
+                if _is_full_market_holiday(nxt_td):
+                    continue
+                next_dt_utc = cand_et.astimezone(datetime.timezone.utc)
+                break
+
+        return {
+            "market_open": market_open,
+            "in_eval_window": in_eval_window,
+            "is_holiday": is_holiday,
+            "can_evaluate": can_evaluate,
+            "window_slot": window_slot,
+            "skip_action": skip_action or "HOLD",
+            "active_date": active_date_iso,
+            "eval_target_date": eval_target_date,
+            "reason_fa": reason_fa,
+            "next_check_utc": next_dt_utc.isoformat(),
+            "next_check_et": _format_et_str(next_dt_utc),
+        }
+
+    # ---- Full Synchronous Cycle (`run_once_sync` · 100% Unified on `KXAMZNPERP`) ----
     def run_once_sync(
         self,
         *,
@@ -2384,18 +2594,14 @@ class AutoPilotScheduler:
             now_iso = dt_now.isoformat()
             now_et_dt = dt_now.astimezone(NY_TZ)
             now_et_str = _format_et_str(dt_now)
-            now_mins = now_et_dt.hour * 60 + now_et_dt.minute
             today_et_date = now_et_dt.strftime("%Y-%m-%d")
 
             cfg = self.get_config()
-            _, start_mins = _parse_hhmm_minutes(cfg["entry_window_start_et"], "start")
-            _, cutoff_mins = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
-            clock_in_window = _is_ny_clock_in_window(now_et_dt, start_mins, cutoff_mins)
-
+            poll_sec = max(5, int(cfg.get("poll_interval_sec") or 60))
             is_manual_run_now = trigger_source == "RUN_NOW"
             should_evaluate_entries = bool(cfg["enabled"]) or is_manual_run_now
 
-            # Step 0: Autonomous 17:00 NY AMZN candle sync (17:05 / 17:20 / 18:00 ET slots + pre-Autopilot catch-up)
+            # Step 0: Autonomous 17:00 NY AMZN candle sync (17:05 / 17:20 / 18:00 ET slots + PRE_AUTOPILOT catch-up)
             price_sync_summary: Optional[Dict[str, Any]] = None
             if self.price_updater is not None:
                 try:
@@ -2421,11 +2627,26 @@ class AutoPilotScheduler:
                         now_utc=dt_now,
                     )
 
-            # Step A: Always monitor, mark-to-market, Auto-TP & settle open positions
+            # Step A: Always monitor & mark-to-market open positions
             reconcile_summary = self.reconcile_open_positions(now_utc=dt_now)
-
-            # Finalize any WAITING_FOR_EDGE records whose target_date entry_window_cutoff_dt has truly passed
             self._finalize_expired_waiting_reports(dt_now, cfg=cfg)
+
+            audit_opt: Optional[Dict[str, Any]] = None
+            prof_opt: Optional[Dict[str, Any]] = None
+            pq_opt: Optional[Path] = None
+            try:
+                prof_opt, pq_opt = self._resolve_active_profile_and_parquet()
+                audit_opt = self.engine.get_dataset_audit(prof_opt["id"], pq_opt)
+            except FileNotFoundError:
+                prof_opt = None
+                pq_opt = None
+
+            sess = self._resolve_perp_session_window(
+                dt_now=dt_now,
+                audit=audit_opt,
+                ignore_time_window=ignore_time_window,
+                poll_interval_sec=poll_sec,
+            )
 
             timeframe_outcomes: Dict[str, Any] = {}
 
@@ -2434,11 +2655,13 @@ class AutoPilotScheduler:
                     "timestamp_utc": now_iso,
                     "timestamp_et": now_et_str,
                     "trigger_source": trigger_source,
-                    "in_entry_window": clock_in_window,
+                    "active_ticker": PERP_MARKET_TICKER,
+                    "in_entry_window": bool(sess["in_eval_window"] and not sess["is_holiday"]),
+                    "session_window": sess,
                     "price_sync": price_sync_summary,
                     "reconcile": reconcile_summary,
                     "entry_evaluated": False,
-                    "reason": "اتوپایلوت خاموش است (فقط پایش و تسویه پوزیشن‌های باز انجام شد).",
+                    "reason": "اتوپایلوت KXAMZNPERP خاموش است (فقط پایش و همگام‌سازی انجام شد).",
                     "timeframes": timeframe_outcomes,
                 }
                 self._last_check_utc = now_iso
@@ -2446,14 +2669,15 @@ class AutoPilotScheduler:
                 self._last_cycle_summary = summary
                 return summary
 
-            try:
-                prof, pq_path = self._resolve_active_profile_and_parquet()
-            except FileNotFoundError:
+            if prof_opt is None or pq_opt is None:
                 summary = {
                     "timestamp_utc": now_iso,
                     "timestamp_et": now_et_str,
                     "trigger_source": trigger_source,
-                    "in_entry_window": clock_in_window,
+                    "active_ticker": PERP_MARKET_TICKER,
+                    "in_entry_window": bool(sess["in_eval_window"] and not sess["is_holiday"]),
+                    "session_window": sess,
+                    "price_sync": price_sync_summary,
                     "reconcile": reconcile_summary,
                     "entry_evaluated": False,
                     "reason": "دیتابیس آمازون (AMZN) هنوز خالی است؛ لطفاً ابتدا فایل اکسل آمازون (.xlsx) را بارگذاری نمایید.",
@@ -2468,13 +2692,13 @@ class AutoPilotScheduler:
             if (
                 cfg["auto_sync_sheets"]
                 and self.sync_profile_fn is not None
-                and bool(str(prof.get("spreadsheet_url") or "").strip())
-                and (ignore_time_window or clock_in_window)
+                and bool(str(prof_opt.get("spreadsheet_url") or "").strip())
+                and sess["can_evaluate"]
                 and self._last_auto_sync_et_date != today_et_date
             ):
                 self._last_auto_sync_et_date = today_et_date
                 try:
-                    sync_res = self.sync_profile_fn(prof["id"])
+                    sync_res = self.sync_profile_fn(prof_opt["id"])
                     if sync_res.get("synced"):
                         self._push_event(
                             "INFO",
@@ -2488,78 +2712,162 @@ class AutoPilotScheduler:
                         now_utc=dt_now,
                     )
 
-            active_timeframes: List[str] = []
-            if cfg["daily_enabled"]:
-                active_timeframes.append("daily")
-            if cfg["weekly_enabled"]:
-                active_timeframes.append("weekly")
+            if not sess["can_evaluate"]:
+                perp_skip = {
+                    "ticker": PERP_MARKET_TICKER,
+                    "action": sess["skip_action"],
+                    "executed": False,
+                    "active_date": sess["active_date"],
+                    "window_slot": sess["window_slot"],
+                    "is_holiday": sess["is_holiday"],
+                    "market_open": sess["market_open"],
+                    "message": sess["reason_fa"],
+                }
+                timeframe_outcomes["perp"] = perp_skip
+                self._last_perp_telemetry = {
+                    **(self._last_perp_telemetry or {}),
+                    "active_date": sess["active_date"],
+                    "window_slot": sess["window_slot"],
+                    "market_open": sess["market_open"],
+                    "in_eval_window": sess["in_eval_window"],
+                    "is_holiday": sess["is_holiday"],
+                    "last_scheduler_action": sess["skip_action"],
+                    "last_scheduler_message_fa": sess["reason_fa"],
+                    "last_scheduler_at_et": now_et_str,
+                    "next_check_utc": sess["next_check_utc"],
+                    "next_check_et": sess["next_check_et"],
+                }
+                summary = {
+                    "timestamp_utc": now_iso,
+                    "timestamp_et": now_et_str,
+                    "trigger_source": trigger_source,
+                    "active_ticker": PERP_MARKET_TICKER,
+                    "in_entry_window": False,
+                    "ignore_time_window": ignore_time_window,
+                    "session_window": sess,
+                    "price_sync": price_sync_summary,
+                    "reconcile": reconcile_summary,
+                    "entry_evaluated": False,
+                    "reason": sess["reason_fa"],
+                    "timeframes": timeframe_outcomes,
+                }
+                self._last_check_utc = now_iso
+                self._last_check_et = now_et_str
+                self._last_cycle_summary = summary
+                return summary
 
-            any_in_target_window = False
             any_entry_evaluated = False
+            try:
+                perp_mode = str(cfg.get("execution_mode") or "DRY_RUN").strip().upper()
+                perp_res = self.execute_perp_delta_rebalance(
+                    profile_id=prof_opt["id"],
+                    target_date=sess["eval_target_date"],
+                    mode=perp_mode,
+                    confirm_live=(perp_mode == "LIVE"),
+                    preserve_aligned_hold=(not reset_day_lock),
+                    trigger_source=trigger_source,
+                    now_utc=dt_now,
+                )
+                pb_res = perp_res.get("playbook") or {}
+                act_day_res = pb_res.get("active_day_plan") or {}
+                d_plan_res = perp_res.get("delta_plan") or {}
+                snap_res = perp_res.get("snapshot") or {}
+                q_res = snap_res.get("quote") or {}
+                cur_cnt_after = (
+                    float(((snap_res.get("live_account") or {}).get("current_contracts")) or 0.0)
+                    if perp_mode == "LIVE"
+                    else float(((snap_res.get("paper_ledger") or {}).get("current_contracts")) or 0.0)
+                )
+                timeframe_outcomes["perp"] = {
+                    "ticker": PERP_MARKET_TICKER,
+                    "action": perp_res.get("action"),
+                    "executed": bool(perp_res.get("executed")),
+                    "active_date": act_day_res.get("date") or sess["eval_target_date"],
+                    "window_slot": sess["window_slot"],
+                    "pattern_code": pb_res.get("pattern_code"),
+                    "category": pb_res.get("category"),
+                    "category_label_fa": pb_res.get("category_label_fa"),
+                    "target_position": act_day_res.get("target_position"),
+                    "target_leverage": act_day_res.get("target_leverage"),
+                    "current_contracts": cur_cnt_after,
+                    "target_contracts": d_plan_res.get("target_contracts", act_day_res.get("target_contracts")),
+                    "delta_contracts": d_plan_res.get("delta_contracts"),
+                    "canceled_resting_ids": perp_res.get("canceled_resting_ids") or [],
+                    "report_id": perp_res.get("report_id"),
+                    "message": perp_res.get("message_fa"),
+                }
+                self._last_perp_telemetry = {
+                    "ticker": PERP_MARKET_TICKER,
+                    "strategy_id": PLAYBOOK_STRATEGY_ID,
+                    "active_date": act_day_res.get("date") or sess["eval_target_date"],
+                    "week_monday": snap_res.get("week_monday"),
+                    "week_friday": snap_res.get("week_friday"),
+                    "week_open_p0": snap_res.get("week_open_p0"),
+                    "pattern_code": pb_res.get("pattern_code"),
+                    "category": pb_res.get("category"),
+                    "category_label_fa": pb_res.get("category_label_fa"),
+                    "command": pb_res.get("command"),
+                    "command_label_fa": pb_res.get("command_label_fa"),
+                    "weekly_trend_dir": pb_res.get("weekly_trend_dir") or pb_res.get("weekly_tie_dir"),
+                    "weekly_vote_ratio_label": pb_res.get("weekly_vote_ratio_label"),
+                    "target_sign": act_day_res.get("target_sign"),
+                    "target_position": act_day_res.get("target_position"),
+                    "target_position_fa": act_day_res.get("target_position_fa"),
+                    "target_leverage": act_day_res.get("target_leverage"),
+                    "current_contracts": cur_cnt_after,
+                    "target_contracts": d_plan_res.get("target_contracts", act_day_res.get("target_contracts")),
+                    "delta_contracts": d_plan_res.get("delta_contracts"),
+                    "share_price_usd": q_res.get("share_price_usd"),
+                    "contract_price_usd": q_res.get("contract_mark_price"),
+                    "base_budget_usd": snap_res.get("base_budget_usd"),
+                    "block_mode": snap_res.get("block_mode"),
+                    "zigzag_mode": snap_res.get("zigzag_mode"),
+                    "window_slot": sess["window_slot"],
+                    "market_open": sess["market_open"],
+                    "in_eval_window": sess["in_eval_window"],
+                    "is_holiday": sess["is_holiday"],
+                    "last_scheduler_action": perp_res.get("action"),
+                    "last_scheduler_executed": bool(perp_res.get("executed")),
+                    "last_scheduler_message_fa": perp_res.get("message_fa"),
+                    "last_scheduler_at_et": now_et_str,
+                    "next_check_utc": sess["next_check_utc"],
+                    "next_check_et": sess["next_check_et"],
+                }
+                any_entry_evaluated = True
+            except Exception as exc:
+                perp_err = f"خطا در تطبیق پوزیشن {PERP_MARKET_TICKER}: {exc}"
+                timeframe_outcomes["perp"] = {
+                    "ticker": PERP_MARKET_TICKER,
+                    "action": "ERROR",
+                    "executed": False,
+                    "message": perp_err,
+                }
+                self._last_perp_telemetry = {
+                    **(self._last_perp_telemetry or {}),
+                    "last_scheduler_action": "ERROR",
+                    "last_scheduler_executed": False,
+                    "last_scheduler_message_fa": perp_err,
+                    "last_scheduler_at_et": now_et_str,
+                    "next_check_utc": sess["next_check_utc"],
+                    "next_check_et": sess["next_check_et"],
+                }
+                self._push_event("ERROR", perp_err, now_utc=dt_now, timeframe="perp", event_ticker=PERP_MARKET_TICKER)
 
-            for tf in active_timeframes:
-                try:
-                    tf_res = self._evaluate_timeframe_entry(
-                        prof=prof,
-                        pq_path=pq_path,
-                        timeframe=tf,
-                        cfg=cfg,
-                        dt_now=dt_now,
-                        ignore_time_window=ignore_time_window,
-                        reset_day_lock=reset_day_lock,
-                        trigger_source=trigger_source,
-                    )
-                    timeframe_outcomes[tf] = tf_res
-                    act = str(tf_res.get("action") or "")
-                    if tf_res.get("in_target_window"):
-                        any_in_target_window = True
-                    if act not in ("WAITING_FOR_WINDOW", "PAST_ENTRY_CUTOFF"):
-                        any_entry_evaluated = True
-                except Exception as exc:
-                    err_msg = f"خطا در بررسی افق {tf.upper()}: {exc}"
-                    timeframe_outcomes[tf] = {"action": "ERROR", "message": err_msg}
-                    self._push_event("ERROR", err_msg, now_utc=dt_now, timeframe=tf)
-
-            if bool(cfg.get("enabled")) and bool(cfg.get("perp_enabled", True)) and (ignore_time_window or clock_in_window):
-                try:
-                    perp_mode = str(cfg.get("execution_mode") or "DRY_RUN").strip().upper()
-                    perp_res = self.execute_perp_delta_rebalance(
-                        profile_id=prof["id"],
-                        target_date=today_et_date,
-                        mode=perp_mode,
-                        confirm_live=(perp_mode == "LIVE"),
-                    )
-                    timeframe_outcomes["perp"] = {
-                        "action": perp_res.get("action"),
-                        "executed": perp_res.get("executed"),
-                        "pattern_code": ((perp_res.get("playbook") or {}).get("pattern_code")),
-                        "category": ((perp_res.get("playbook") or {}).get("category")),
-                        "message": perp_res.get("message_fa"),
-                    }
-                    any_entry_evaluated = True
-                except Exception as exc:
-                    perp_err = f"خطا در تطبیق پوزیشن KXAMZNPERP: {exc}"
-                    timeframe_outcomes["perp"] = {"action": "ERROR", "message": perp_err}
-                    self._push_event("ERROR", perp_err, now_utc=dt_now, timeframe="perp", event_ticker=PERP_MARKET_TICKER)
-
-            summary: Dict[str, Any] = {
+            summary = {
                 "timestamp_utc": now_iso,
                 "timestamp_et": now_et_str,
                 "trigger_source": trigger_source,
-                "in_entry_window": any_in_target_window if active_timeframes else clock_in_window,
+                "active_ticker": PERP_MARKET_TICKER,
+                "in_entry_window": bool(sess["in_eval_window"] and not sess["is_holiday"]),
                 "ignore_time_window": ignore_time_window,
+                "session_window": sess,
                 "price_sync": price_sync_summary,
                 "reconcile": reconcile_summary,
                 "entry_evaluated": any_entry_evaluated,
                 "timeframes": timeframe_outcomes,
             }
-            if not any_entry_evaluated and timeframe_outcomes:
-                first_msg = next(
-                    (str(v.get("message")) for v in timeframe_outcomes.values() if v.get("message")),
-                    None,
-                )
-                if first_msg:
-                    summary["reason"] = first_msg
+            if not any_entry_evaluated and timeframe_outcomes.get("perp", {}).get("message"):
+                summary["reason"] = str(timeframe_outcomes["perp"]["message"])
 
             self._last_check_utc = now_iso
             self._last_check_et = now_et_str
@@ -4659,6 +4967,120 @@ class AutoPilotScheduler:
             "updated_at_et": live_snap.get("updated_at_et") or now_et_str,
         }
 
+    def _build_perp_status_telemetry(
+        self,
+        *,
+        dt_now: datetime.datetime,
+        cfg: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        poll_sec = max(5, int(cfg.get("poll_interval_sec") or 60))
+        audit_opt: Optional[Dict[str, Any]] = None
+        prof_opt: Optional[Dict[str, Any]] = None
+        try:
+            prof_opt, pq_opt = self._resolve_active_profile_and_parquet()
+            audit_opt = self.engine.get_dataset_audit(prof_opt["id"], pq_opt)
+        except Exception:
+            prof_opt = None
+            audit_opt = None
+
+        sess = self._resolve_perp_session_window(
+            dt_now=dt_now,
+            audit=audit_opt,
+            ignore_time_window=False,
+            poll_interval_sec=poll_sec,
+        )
+
+        cached = dict(self._last_perp_telemetry or {})
+        telemetry: Dict[str, Any] = {
+            "ticker": PERP_MARKET_TICKER,
+            "strategy_id": PLAYBOOK_STRATEGY_ID,
+            "active_date": sess["eval_target_date"],
+            "week_monday": cached.get("week_monday"),
+            "week_friday": cached.get("week_friday"),
+            "week_open_p0": cached.get("week_open_p0"),
+            "pattern_code": cached.get("pattern_code"),
+            "category": cached.get("category"),
+            "category_label_fa": cached.get("category_label_fa"),
+            "command": cached.get("command"),
+            "command_label_fa": cached.get("command_label_fa"),
+            "weekly_trend_dir": cached.get("weekly_trend_dir"),
+            "weekly_vote_ratio_label": cached.get("weekly_vote_ratio_label"),
+            "target_sign": cached.get("target_sign", 0),
+            "target_position": cached.get("target_position", "FLAT"),
+            "target_position_fa": cached.get("target_position_fa", "خنثی (FLAT)"),
+            "target_leverage": cached.get("target_leverage", 0.0),
+            "current_contracts": cached.get("current_contracts", 0.0),
+            "target_contracts": cached.get("target_contracts", 0.0),
+            "delta_contracts": cached.get("delta_contracts", 0.0),
+            "share_price_usd": cached.get("share_price_usd"),
+            "contract_price_usd": cached.get("contract_price_usd"),
+            "base_budget_usd": float(cfg.get("perp_base_budget_usd") or 100.0),
+            "block_mode": cfg.get("perp_block_mode") or BLOCK_MODE_TWO_WAY_FLIP,
+            "zigzag_mode": cfg.get("perp_zigzag_mode") or ZIGZAG_MODE_WEEKLY_TREND_OPEN,
+            "window_slot": sess["window_slot"],
+            "market_open": sess["market_open"],
+            "in_eval_window": sess["in_eval_window"],
+            "is_holiday": sess["is_holiday"],
+            "last_scheduler_action": cached.get("last_scheduler_action"),
+            "last_scheduler_executed": bool(cached.get("last_scheduler_executed", False)),
+            "last_scheduler_message_fa": cached.get("last_scheduler_message_fa") or sess["reason_fa"],
+            "last_scheduler_at_et": cached.get("last_scheduler_at_et") or self._last_check_et,
+            "next_check_utc": sess["next_check_utc"],
+            "next_check_et": sess["next_check_et"],
+        }
+
+        if prof_opt is not None and audit_opt and (audit_opt.get("dates") or []):
+            try:
+                snap = self.build_weekly_perp_playbook_snapshot(
+                    profile_id=prof_opt["id"],
+                    target_date=sess["eval_target_date"],
+                    block_mode=cfg.get("perp_block_mode"),
+                    zigzag_mode=cfg.get("perp_zigzag_mode"),
+                    base_budget_usd=float(cfg.get("perp_base_budget_usd") or 100.0),
+                    force_refresh_quote=False,
+                )
+                pb = snap.get("playbook") or {}
+                act_d = pb.get("active_day_plan") or {}
+                d_prev = snap.get("delta_preview") or {}
+                q_s = snap.get("quote") or {}
+                exec_m = str(cfg.get("execution_mode") or "DRY_RUN").strip().upper()
+                cur_c = (
+                    float(((snap.get("live_account") or {}).get("current_contracts")) or 0.0)
+                    if (exec_m == "LIVE" and (snap.get("live_account") or {}).get("margin_enabled"))
+                    else float(((snap.get("paper_ledger") or {}).get("current_contracts")) or 0.0)
+                )
+                telemetry.update(
+                    {
+                        "active_date": act_d.get("date") or sess["eval_target_date"],
+                        "week_monday": snap.get("week_monday"),
+                        "week_friday": snap.get("week_friday"),
+                        "week_open_p0": snap.get("week_open_p0"),
+                        "pattern_code": pb.get("pattern_code"),
+                        "category": pb.get("category"),
+                        "category_label_fa": pb.get("category_label_fa"),
+                        "command": pb.get("command"),
+                        "command_label_fa": pb.get("command_label_fa"),
+                        "weekly_trend_dir": pb.get("weekly_trend_dir") or pb.get("weekly_tie_dir"),
+                        "weekly_vote_ratio_label": pb.get("weekly_vote_ratio_label"),
+                        "target_sign": act_d.get("target_sign", 0),
+                        "target_position": act_d.get("target_position", "FLAT"),
+                        "target_position_fa": act_d.get("target_position_fa", "خنثی (FLAT)"),
+                        "target_leverage": act_d.get("target_leverage", 0.0),
+                        "current_contracts": cur_c,
+                        "target_contracts": d_prev.get("target_contracts", act_d.get("target_contracts", 0.0)),
+                        "delta_contracts": d_prev.get("delta_contracts", 0.0),
+                        "share_price_usd": q_s.get("share_price_usd"),
+                        "contract_price_usd": q_s.get("contract_mark_price"),
+                        "base_budget_usd": snap.get("base_budget_usd"),
+                        "block_mode": snap.get("block_mode"),
+                        "zigzag_mode": snap.get("zigzag_mode"),
+                    }
+                )
+            except Exception:
+                pass
+
+        return telemetry, sess
+
     def get_status(self, now_utc: Optional[datetime.datetime] = None) -> Dict[str, Any]:
         dt_now = now_utc or datetime.datetime.now(datetime.timezone.utc)
         ny_now = dt_now.astimezone(NY_TZ)
@@ -4667,48 +5089,37 @@ class AutoPilotScheduler:
         now_et_full = _format_et_str(dt_now)
 
         cfg = self.get_config()
-        _, start_mins = _parse_hhmm_minutes(cfg["entry_window_start_et"], "start")
-        _, cutoff_mins = _parse_hhmm_minutes(cfg["entry_window_cutoff_et"], "cutoff")
-        in_window = _is_ny_clock_in_window(ny_now, start_mins, cutoff_mins)
+        perp_telemetry, sess = self._build_perp_status_telemetry(dt_now=dt_now, cfg=cfg)
+        in_window = bool(sess["in_eval_window"] and not sess["is_holiday"])
 
         reports = self._load_reports()
-        open_positions_count = sum(1 for r in reports if r.get("status") in ("OPEN", "FREEROLL_RUNNER"))
-        today_autopilot = [
-            r
-            for r in reports
-            if r.get("source") == "AUTOPILOT"
-            and (
-                str(r.get("created_at_et") or "").startswith(today_et)
-                or str(r.get("target_date") or "") >= today_et
-            )
-        ]
+        open_reports_count = sum(1 for r in reports if r.get("status") in ("OPEN", "FREEROLL_RUNNER"))
+        cur_perp_cnt = float(perp_telemetry.get("current_contracts") or 0.0)
+        open_positions_count = max(open_reports_count, 1 if abs(cur_perp_cnt) >= 0.01 else 0)
 
         if not cfg["enabled"]:
             today_cycle_state = "DISABLED"
-            today_cycle_label_fa = "ربات خاموش است"
-        elif any(r.get("status") == "WAITING_PULLBACK_ANTI_CHASE" for r in today_autopilot):
-            today_cycle_state = "WAITING_PULLBACK_ANTI_CHASE"
-            today_cycle_label_fa = "🛡️ قفل ضدتعقیب (Anti-Chase) فعال · منتظر پولبک ≤ ۶۳¢"
-        elif any(r.get("status") in EXECUTED_POSITION_STATUSES for r in today_autopilot):
-            today_cycle_state = "POSITION_ENTERED"
-            today_cycle_label_fa = "پوزیشن دوپله‌ای دوره فعال ثبت شد ✓ (قفل چرخه)"
-        elif any(r.get("status") == "WAITING_FOR_EDGE" for r in today_autopilot):
-            today_cycle_state = "WAITING_FOR_EDGE"
-            today_cycle_label_fa = "در حال رصد مظنه ATM و پولبک..."
-        elif any(r.get("status") in SKIPPED_POSITION_STATUSES for r in today_autopilot):
-            today_cycle_state = "SKIPPED_BY_GATE"
-            today_cycle_label_fa = "ردشده توسط فیلتر ایمنی"
-        elif in_window:
-            today_cycle_state = "SCANNING_WINDOW"
-            today_cycle_label_fa = "در پنجره ورود · آماده شکار"
-        else:
+            today_cycle_label_fa = "ربات KXAMZNPERP خاموش است"
+        elif sess["is_holiday"]:
+            today_cycle_state = "SKIP_MARKET_HOLIDAY"
+            today_cycle_label_fa = f"تعطیلی کامل بازار ({sess['active_date']}) · عدم ارسال سفارش"
+        elif not sess["market_open"]:
             today_cycle_state = "WAITING_FOR_WINDOW"
-            win_wait_lbl = (
-                f"{cfg['entry_window_start_et']} T-1 → {cfg['entry_window_cutoff_et']} ET"
-                if start_mins > cutoff_mins
-                else f"{cfg['entry_window_start_et']} ET"
+            today_cycle_label_fa = "بازار پرپ بسته است (یکشنبه ۱۸:۰۰ تا جمعه ۱۷:۰۰ ET)"
+        elif not sess["in_eval_window"]:
+            today_cycle_state = "WAITING_FOR_WINDOW"
+            today_cycle_label_fa = "در انتظار بازگشایی سشن ۱۸:۰۵ ET"
+        elif abs(cur_perp_cnt) >= 0.01:
+            today_cycle_state = "POSITION_ENTERED"
+            p_dir_lbl = "LONG" if cur_perp_cnt > 0 else "SHORT"
+            today_cycle_label_fa = (
+                f"پوزیشن فعال {PERP_MARKET_TICKER}: {p_dir_lbl} ({cur_perp_cnt:+.2f} قرارداد ۰.۰۲ سهمی)"
             )
-            today_cycle_label_fa = f"در انتظار پنجره ورود ({win_wait_lbl})"
+        else:
+            today_cycle_state = "SCANNING_WINDOW"
+            today_cycle_label_fa = (
+                f"در پنجره فعال {PERP_MARKET_TICKER} · پترن {perp_telemetry.get('pattern_code') or '—'}"
+            )
 
         phase2_telemetry = self._build_phase2_status_telemetry(
             cfg=cfg,
@@ -4723,9 +5134,11 @@ class AutoPilotScheduler:
             else None
         )
         return {
-            "strategy_id": DUAL_PULLBACK_STRATEGY_ID,
-            "strategy_badge_fa": DUAL_PULLBACK_BADGE_FA,
+            "strategy_id": PLAYBOOK_STRATEGY_ID,
+            "strategy_badge_fa": PERP_AUTOPILOT_BADGE_FA,
+            "active_ticker": ACTIVE_EXECUTION_TICKER,
             "config": cfg,
+            "perp_telemetry": perp_telemetry,
             "phase2_telemetry": phase2_telemetry,
             "price_sync": price_sync_status,
             "scheduler_running": self._scheduler_running,
@@ -4737,6 +5150,8 @@ class AutoPilotScheduler:
             "in_entry_window": in_window,
             "last_check_utc": self._last_check_utc,
             "last_check_et": self._last_check_et,
+            "next_check_utc": sess["next_check_utc"],
+            "next_check_et": sess["next_check_et"],
             "today_cycle_state": today_cycle_state,
             "today_cycle_label_fa": today_cycle_label_fa,
             "open_positions_count": open_positions_count,
@@ -4870,8 +5285,8 @@ class AutoPilotScheduler:
         kpi_summary = self._compute_kpi_summary(filtered)
         safe_lim = max(1, min(1000, int(limit or 200)))
         return {
-            "strategy_id": DUAL_PULLBACK_STRATEGY_ID,
-            "strategy_badge_fa": DUAL_PULLBACK_BADGE_FA,
+            "strategy_id": PLAYBOOK_STRATEGY_ID,
+            "strategy_badge_fa": PERP_AUTOPILOT_BADGE_FA,
             "total_matching": len(filtered),
             "kpi_summary": kpi_summary,
             "reports": filtered[:safe_lim],
@@ -5395,10 +5810,24 @@ class AutoPilotScheduler:
             week_trading_rows = list(week_candidates)
             holiday_skipped_dates = []
 
-        daily_chains_state = self.storage.load_chains_state(timeframe="daily")
-        weekly_chains_state = self.storage.load_chains_state(timeframe="weekly")
+        cfg_daily_cid = str(cfg.get("daily_chain_id") or "ens_ref3_aligned").strip() or "ens_ref3_aligned"
+        cfg_weekly_cid = (
+            str(cfg.get("weekly_chain_id") or "weekly_ens_ref3_aligned").strip()
+            or "weekly_ens_ref3_aligned"
+        )
+        d_ch, d_ens_id, daily_chains_state, d_top1_meta = self._resolve_chain_for_autopilot(
+            profile_id=prof["id"],
+            pq_path=pq_path,
+            timeframe="daily",
+            configured_chain_id=cfg_daily_cid,
+            target_date=str(week_trading_rows[-1]["date"]),
+        )
+        d_slot_min_rows = int(d_ch.get("min_rows") or d_ch.get("min_samples") or 5)
+        d_slot_steps = [] if d_ens_id else (d_ch.get("steps") or [])
+        d_slot_order_mode = str(d_ch.get("order_mode") or "priority")
 
         day_signals: List[Dict[str, Any]] = []
+        day_extra_by_date: Dict[str, Dict[str, Any]] = {}
         candidate_p0 = 0.0
         week_open_p0 = 0.0
         for idx_day, r in enumerate(week_trading_rows):
@@ -5409,14 +5838,16 @@ class AutoPilotScheduler:
                 conn=None,
                 tbl="",
                 target_date=d_str,
-                chain_steps=[],
-                min_samples=5,
+                chain_steps=d_slot_steps,
+                min_samples=d_slot_min_rows,
+                order_mode=d_slot_order_mode,
                 include_today=False,
                 timeframe="daily",
                 reference_chains=daily_chains_state["chains"],
-                ensemble_id="ens_ref3_aligned",
+                ensemble_id=d_ens_id,
             )
             ens_meta = d_res.get("ensemble") or {}
+            fc_meta = d_res.get("formula_consensus") or {}
             kt = d_res.get("kalshi_targets") or {}
             p0_v = float(kt.get("base_price") or 0.0)
             if p0_v > 0.0:
@@ -5427,19 +5858,47 @@ class AutoPilotScheduler:
                     week_open_p0 = round(day0_open, PRICE_DECIMALS)
                 elif p0_v > 0.0:
                     week_open_p0 = round(p0_v, PRICE_DECIMALS)
+
+            if d_ens_id:
+                d_agree = int(ens_meta.get("agree_count") or 3)
+                d_tot_m = int(ens_meta.get("total_members") or 3)
+                member_min_rows = {
+                    str(m.get("chain_id")): int(m.get("min_rows") or m.get("min_samples") or 5)
+                    for m in (ens_meta.get("members") or [])
+                    if m.get("chain_id")
+                }
+            else:
+                d_agree = int(fc_meta.get("agree_count") or 1)
+                d_tot_m = int(fc_meta.get("total_formulas") or 1)
+                member_min_rows = {str(d_ch.get("id")): d_slot_min_rows}
+
             day_signals.append(
                 {
                     "date": d_str,
                     "weekday": str(r.get("weekday") or "").strip().upper()[:3],
                     "predicted_dir": d_res.get("predicted_dir") or "UP",
-                    "agree_count": int(ens_meta.get("agree_count") or 3),
-                    "total_members": int(ens_meta.get("total_members") or 3),
+                    "agree_count": d_agree,
+                    "total_members": d_tot_m,
                     "win_rate_pct": float(d_res.get("win_rate_pct") or 50.0),
                     "actual_dir": d_res.get("actual_dir") or r.get("actual_dir") or "PENDING",
                     "unique_twins_count": int(d_res.get("final_count") or 0),
                     "base_p0": round(p0_v, PRICE_DECIMALS) if p0_v > 0.0 else None,
+                    "member_min_rows": member_min_rows,
                 }
             )
+            day_extra_by_date[d_str] = {
+                "up_twins": int(d_res.get("up_count") or 0),
+                "down_twins": int(d_res.get("down_count") or 0),
+                "unique_twins_count": int(d_res.get("final_count") or 0),
+                "confidence_pct": float(d_res.get("win_rate_pct") or 50.0),
+                "base_p0": round(p0_v, PRICE_DECIMALS) if p0_v > 0.0 else None,
+                "tp1": self._compact_target_level(kt.get("tp1")),
+                "tp2": self._compact_target_level(kt.get("tp2")),
+                "tp3": self._compact_target_level(kt.get("tp3")),
+                "adverse_bound": self._compact_target_level(kt.get("adverse_bound")),
+                "member_votes": self._extract_member_votes_snapshot(d_res),
+                "member_min_rows": member_min_rows,
+            }
 
         weekly_tie_dir = "UP"
         weekly_row_date: Optional[str] = None
@@ -5447,6 +5906,9 @@ class AutoPilotScheduler:
         weekly_agree_count = 3
         weekly_total_members = 3
         weekly_vote_ratio: Optional[str] = "3/3"
+        weekly_resolved_cid = "weekly_ens_ref3_aligned"
+        weekly_resolved_name = "توافق ۳تایی هم‌سو هفتگی"
+        weekly_member_min_rows: Dict[str, int] = {}
         try:
             wk_target_hint = week_trading_rows[-1]["date"]
             for wk_item in audit.get("weekly_dates") or []:
@@ -5454,27 +5916,52 @@ class AutoPilotScheduler:
                 if wk_d and self._monday_of_iso_date(wk_d) == target_monday:
                     wk_target_hint = wk_d
                     break
+            w_ch, w_ens_id, weekly_chains_state, _ = self._resolve_chain_for_autopilot(
+                profile_id=prof["id"],
+                pq_path=pq_path,
+                timeframe="weekly",
+                configured_chain_id=cfg_weekly_cid,
+                target_date=wk_target_hint,
+            )
+            weekly_resolved_cid = str(w_ch.get("id") or "weekly_ens_ref3_aligned")
+            weekly_resolved_name = str(w_ch.get("name") or weekly_resolved_cid)
+            w_slot_min_rows = int(w_ch.get("min_rows") or w_ch.get("min_samples") or 5)
+            w_slot_steps = [] if w_ens_id else (w_ch.get("steps") or [])
+            w_slot_order_mode = str(w_ch.get("order_mode") or "priority")
+
             w_res = self.smart_engine.run_auto_for_target(
                 profile_id=prof["id"],
                 parquet_path=pq_path,
                 conn=None,
                 tbl="",
                 target_date=wk_target_hint,
-                chain_steps=[],
-                min_samples=5,
+                chain_steps=w_slot_steps,
+                min_samples=w_slot_min_rows,
+                order_mode=w_slot_order_mode,
                 include_today=False,
                 timeframe="weekly",
                 reference_chains=weekly_chains_state["chains"],
-                ensemble_id="weekly_ens_ref3_aligned",
+                ensemble_id=w_ens_id,
             )
             weekly_tie_dir = str(w_res.get("predicted_dir") or "UP").upper()
             weekly_row_date = str(w_res.get("target_date") or wk_target_hint)
             weekly_win_rate_pct = round(float(w_res.get("win_rate_pct") or 50.0), 2)
             w_ens = w_res.get("ensemble") or {}
-            if w_ens.get("agree_count") is not None:
-                weekly_agree_count = int(w_ens["agree_count"])
-            if w_ens.get("total_members") is not None:
-                weekly_total_members = int(w_ens["total_members"])
+            w_fc = w_res.get("formula_consensus") or {}
+            if w_ens_id:
+                if w_ens.get("agree_count") is not None:
+                    weekly_agree_count = int(w_ens["agree_count"])
+                if w_ens.get("total_members") is not None:
+                    weekly_total_members = int(w_ens["total_members"])
+                weekly_member_min_rows = {
+                    str(m.get("chain_id")): int(m.get("min_rows") or m.get("min_samples") or 5)
+                    for m in (w_ens.get("members") or [])
+                    if m.get("chain_id")
+                }
+            else:
+                weekly_agree_count = int(w_fc.get("agree_count") or 1)
+                weekly_total_members = int(w_fc.get("total_formulas") or 1)
+                weekly_member_min_rows = {weekly_resolved_cid: w_slot_min_rows}
             weekly_vote_ratio = f"{weekly_agree_count}/{weekly_total_members}"
             w_kt = w_res.get("kalshi_targets") or {}
             w_open_px = float(w_kt.get("actual_open_price") or w_kt.get("base_price") or 0.0)
@@ -5547,6 +6034,10 @@ class AutoPilotScheduler:
             dp["target_contracts"] = d_calc["target_contracts"]
             dp["target_shares_equiv"] = d_calc["target_shares_equiv"]
             dp["target_notional_usd"] = d_calc["target_notional_usd"]
+            ex_meta = day_extra_by_date.get(str(dp.get("date") or ""))
+            if ex_meta:
+                dp["member_min_rows"] = ex_meta["member_min_rows"]
+                dp["unique_twins_count"] = ex_meta["unique_twins_count"]
 
         if playbook.get("active_day_index") is not None and playbook.get("days"):
             playbook["active_day_plan"] = playbook["days"][int(playbook["active_day_index"])]
@@ -5604,6 +6095,8 @@ class AutoPilotScheduler:
         if cur_mon_s in weeks_by_monday and not any(w["week_monday"] == cur_mon_s for w in recent_and_upcoming):
             recent_and_upcoming.insert(0, weeks_by_monday[cur_mon_s])
 
+        active_extra = day_extra_by_date.get(str(active_day.get("date") or ""), {})
+
         return {
             "has_dataset": True,
             "strategy_id": PLAYBOOK_STRATEGY_ID,
@@ -5616,6 +6109,11 @@ class AutoPilotScheduler:
             "zigzag_mode": eff_zigzag_mode,
             "base_budget_usd": eff_budget,
             "max_safe_leverage": PERP_MAX_SAFE_LEVERAGE,
+            "daily_chain_id": str(d_ch.get("id") or cfg_daily_cid),
+            "daily_chain_name": str(d_ch.get("name") or cfg_daily_cid),
+            "daily_auto_top1_meta": d_top1_meta,
+            "weekly_chain_id": weekly_resolved_cid,
+            "weekly_chain_name": weekly_resolved_name,
             "week_monday": cur_mon_s,
             "week_friday": (target_monday + datetime.timedelta(days=4)).isoformat(),
             "selected_date": selected_day_for_plan,
@@ -5623,13 +6121,16 @@ class AutoPilotScheduler:
             "week_open_p0": clean_week_open_p0,
             "week_open_contract_p0": clean_week_open_contract_p0,
             "weekly_tie_signal": {
-                "chain_id": "weekly_ens_ref3_aligned",
+                "chain_id": weekly_resolved_cid,
+                "chain_name": weekly_resolved_name,
                 "predicted_dir": weekly_tie_dir,
                 "agree_count": weekly_agree_count,
                 "total_members": weekly_total_members,
                 "vote_ratio_label": weekly_vote_ratio,
                 "win_rate_pct": weekly_win_rate_pct,
+                "member_min_rows": weekly_member_min_rows,
             },
+            "active_day_context": active_extra,
             "holiday_skipped_dates": holiday_skipped_dates,
             "available_weeks": recent_and_upcoming,
             "playbook": playbook,
@@ -5638,6 +6139,255 @@ class AutoPilotScheduler:
             "live_account": live_acct,
             "delta_preview": delta_preview,
         }
+
+    def _record_perp_rebalance_report(
+        self,
+        *,
+        snap: Dict[str, Any],
+        delta_plan: Dict[str, Any],
+        exec_mode: str,
+        trigger_source: str,
+        order_id: str,
+        client_order_id: str,
+        execution_style: str,
+        fee_usd: float,
+        realized_delta_pnl_usd: float = 0.0,
+        new_contracts: float = 0.0,
+        now_utc: Optional[datetime.datetime] = None,
+    ) -> str:
+        """Record an executed `KXAMZNPERP` Delta Rebalance action into Tab 5 `daily_position_reports.json`."""
+        dt_now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+        now_iso = dt_now.isoformat()
+        now_et_str = _format_et_str(dt_now)
+
+        pb = snap.get("playbook") or {}
+        act_day = pb.get("active_day_plan") or {}
+        act_ctx = snap.get("active_day_context") or {}
+        quote = snap.get("quote") or {}
+
+        t_date = str(act_day.get("date") or snap.get("selected_date") or "")
+        sh_px = round(float(quote.get("share_price_usd") or 0.0), PRICE_DECIMALS)
+        c_size = float(quote.get("contract_size") or PERP_DEFAULT_CONTRACT_SIZE)
+        c_px = round(
+            float(quote.get("contract_mark_price") or (sh_px * c_size)),
+            4,
+        )
+        ord_cnt = round(abs(float(delta_plan.get("order_count") or delta_plan.get("delta_contracts") or 0.0)), 4)
+        ord_side = str(delta_plan.get("order_side") or ("bid" if float(delta_plan.get("delta_contracts") or 0.0) >= 0 else "ask"))
+        t_sign = int(act_day.get("target_sign") or 0)
+        t_lev = round(float(act_day.get("target_leverage") or 0.0), 2)
+        pred_dir = "DOWN" if t_sign < 0 else ("UP" if t_sign > 0 else str(act_day.get("predicted_dir") or "UP"))
+        rec_side = "NO" if pred_dir == "DOWN" else "YES"
+        notional_order_usd = round(ord_cnt * c_px, 2)
+        open_notional_usd = round(abs(float(new_contracts)) * c_px, 2)
+
+        is_flattened = abs(float(new_contracts)) < 0.01
+        if is_flattened:
+            rep_status = "SETTLED_WIN" if realized_delta_pnl_usd >= 0.0 else "SETTLED_LOSS"
+            status_lbl = (
+                f"بسته‌شده KXAMZNPERP · سود تحقق‌یافته ${realized_delta_pnl_usd:+,.2f}"
+                if realized_delta_pnl_usd >= 0.0
+                else f"بسته‌شده KXAMZNPERP · زیان تحقق‌یافته ${realized_delta_pnl_usd:+,.2f}"
+            )
+            exit_reason = f"خروج به وضعیت خنثی (0.0x) در پترن {pb.get('pattern_code')} ({pb.get('category')})"
+            closed_utc: Optional[str] = now_iso
+            closed_et: Optional[str] = now_et_str
+            realized_val: Optional[float] = round(realized_delta_pnl_usd, 2)
+        else:
+            rep_status = "OPEN"
+            pos_lbl = "LONG" if new_contracts > 0 else "SHORT"
+            status_lbl = f"پوزیشن باز KXAMZNPERP ({pos_lbl} {t_lev:.1f}x · {new_contracts:+.2f} قرارداد)"
+            exit_reason = ""
+            closed_utc = None
+            closed_et = None
+            realized_val = round(realized_delta_pnl_usd, 2) if abs(realized_delta_pnl_usd) > 0 else None
+
+        src_norm = "AUTOPILOT" if trigger_source in ("SCHEDULER", "RUN_NOW") else "MANUAL"
+        rep_id = f"perp-{exec_mode.lower()}-{t_date}-{uuid.uuid4().hex[:8]}"
+        entry_cents_equiv = max(1, int(round(c_px * 100.0)))
+
+        leg_obj: Dict[str, Any] = {
+            "role": "perp_delta_rebalance",
+            "role_label": f"KXAMZNPERP · {ord_side.upper()} ({pb.get('pattern_code')} · {t_lev:.1f}x)",
+            "bucket_label": str(pb.get("category") or "PERP"),
+            "order_execution_type": execution_style,
+            "order_status": "RESTING" if (exec_mode == "LIVE" and execution_style == "MAKER_POST_ONLY") else "FILLED",
+            "order_status_label": f"{ord_side.upper()} {ord_cnt:.2f}× @ ${c_px:.4f} ({execution_style})",
+            "cancel_after_et": None,
+            "hold_to_settlement": True,
+            "base_weight_pct": 100.0,
+            "weight_pct": 100.0,
+            "order_id": order_id,
+            "maker_order_id": order_id,
+            "taker_order_id": None,
+            "auto_tp_order_id": None,
+            "ticker": PERP_MARKET_TICKER,
+            "strike_display": f"KXAMZNPERP ({ord_side.upper()} · ${sh_px:,.2f}/sh · ${c_px:.4f}/c)",
+            "strike_type": "perp",
+            "floor_strike": sh_px,
+            "cap_strike": None,
+            "side": rec_side,
+            "raw_contracts": round(ord_cnt, 2),
+            "requested_contracts": round(ord_cnt, 2),
+            "canceled_contracts": 0,
+            "contracts": round(ord_cnt, 2),
+            "filled_contracts": round(ord_cnt, 2),
+            "entry_price_cents": entry_cents_equiv,
+            "fair_cents": entry_cents_equiv,
+            "win_twins": int(act_ctx.get("up_twins" if pred_dir == "UP" else "down_twins") or 0),
+            "total_twins": int(act_ctx.get("unique_twins_count") or 0),
+            "net_edge_cents": 0.0,
+            "ev_per_dollar": 0.0,
+            "ev_per_dollar_pct": 0.0,
+            "raw_quarter_kelly_pct": 0.0,
+            "adjusted_quarter_kelly_pct": 0.0,
+            "fee_dollars": round(fee_usd, 4),
+            "total_cost_usd": notional_order_usd,
+            "committed_cost_usd": notional_order_usd,
+            "max_payout_usd": notional_order_usd,
+            "auto_tp_cents": None,
+            "tp_sell_contracts": 0,
+            "freeroll_sell_count": 0,
+            "runner_contracts": round(ord_cnt, 2),
+            "exit_strategy": "PERP_32_PATTERN_NO_SL",
+            "freeroll_tp_filled": False,
+            "freeroll_tp_payout_usd": None,
+            "current_bid_cents": entry_cents_equiv,
+            "exit_price_cents": entry_cents_equiv if is_flattened else None,
+            "exit_fee_usd": 0.0,
+            "payout_usd": None,
+            "unrealized_pnl_usd": 0.0,
+            "realized_pnl_usd": realized_val,
+            "leg_status": rep_status,
+            "settlement_gold_price": sh_px if is_flattened else None,
+            "exited_at": closed_utc,
+        }
+
+        vote_lbl = str(act_day.get("vote_ratio_label") or pb.get("weekly_vote_ratio_label") or "3/3")
+        agree_n = int(act_day.get("agree_count") or 3)
+        tot_m = int(act_day.get("total_members") or 3)
+        tier_str = "FULL" if agree_n >= tot_m else "CAUTIOUS"
+
+        report_entry: Dict[str, Any] = {
+            "report_id": rep_id,
+            "idempotency_key": f"KXAMZNPERP:{exec_mode}:{t_date}:{client_order_id}",
+            "tranche_number": 1,
+            "tranche_code": str(pb.get("pattern_code") or "PERP"),
+            "tranche_label": f"{pb.get('pattern_code')} · {pb.get('category')} · {t_lev:.1f}x",
+            "tranche_stage": "CYCLE_COMPLETE" if is_flattened else "OPEN",
+            "anchor_price_p0": snap.get("week_open_p0") or sh_px,
+            "anchor_ticker": PERP_MARKET_TICKER,
+            "anchor_strike_val": snap.get("week_open_p0") or sh_px,
+            "anchor_source": quote.get("price_source") or "KXAMZNPERP",
+            "spot_price_at_eval": sh_px,
+            "strategy_id": PLAYBOOK_STRATEGY_ID,
+            "strategy_badge_fa": PERP_AUTOPILOT_BADGE_FA,
+            "pattern_code": pb.get("pattern_code"),
+            "perp_category": pb.get("category"),
+            "perp_category_label_fa": pb.get("category_label_fa"),
+            "target_position": act_day.get("target_position"),
+            "target_leverage": t_lev,
+            "target_contracts": round(float(delta_plan.get("target_contracts") or new_contracts), 2),
+            "delta_contracts": round(float(delta_plan.get("delta_contracts") or 0.0), 2),
+            "contract_price_usd": c_px,
+            "share_price_usd": sh_px,
+            "is_locked_final": is_flattened,
+            "created_at_utc": now_iso,
+            "created_at_et": now_et_str,
+            "updated_at_utc": now_iso,
+            "updated_at_et": now_et_str,
+            "closed_at_utc": closed_utc,
+            "closed_at_et": closed_et,
+            "source": src_norm,
+            "trigger_source": trigger_source,
+            "execution_mode": exec_mode,
+            "profile_id": str(snap.get("profile_id") or "amzn"),
+            "timeframe": "weekly" if str(pb.get("category")) == "ZIGZAG_WEEKLY_OPEN" else "daily",
+            "target_date": t_date,
+            "event_ticker": PERP_MARKET_TICKER,
+            "series_ticker": PERP_MARKET_TICKER,
+            "configured_chain_id": str(snap.get("daily_chain_id") or "ens_ref3_aligned"),
+            "auto_top1_meta": snap.get("daily_auto_top1_meta"),
+            "chain_id": str(snap.get("daily_chain_id") or "ens_ref3_aligned"),
+            "chain_name": f"{pb.get('pattern_code')} · {pb.get('category_label_fa') or pb.get('category')}",
+            "is_ensemble": True,
+            "predicted_dir": pred_dir,
+            "recommended_side": rec_side,
+            "unique_twins_count": int(act_ctx.get("unique_twins_count") or 0),
+            "up_twins": int(act_ctx.get("up_twins") or 0),
+            "down_twins": int(act_ctx.get("down_twins") or 0),
+            "confidence_pct": round(float(act_ctx.get("confidence_pct") or act_day.get("win_rate_pct") or 50.0), 2),
+            "base_price": sh_px,
+            "base_price_source": str(quote.get("price_source") or "KXAMZNPERP"),
+            "implied_spot_price": sh_px,
+            "tp1": act_ctx.get("tp1"),
+            "tp2": act_ctx.get("tp2"),
+            "tp3": act_ctx.get("tp3"),
+            "adverse_bound": act_ctx.get("adverse_bound"),
+            "consensus_sizing": {
+                "enabled": True,
+                "tier": tier_str,
+                "badge_fa": f"پترن {pb.get('pattern_code')} · اهرم {t_lev:.1f}x",
+                "vote_ratio_label": vote_lbl,
+                "agree_count": agree_n,
+                "total_formulas": tot_m,
+                "is_unanimous": agree_n >= tot_m,
+                "effective_multiplier": t_lev,
+                "barbell_split_label": f"KXAMZNPERP · 0.02sh · {t_lev:.1f}x",
+            },
+            "member_votes": list(act_ctx.get("member_votes") or []),
+            "best_candidate_snapshot": None,
+            "legs": [leg_obj],
+            "total_contracts": round(ord_cnt, 2),
+            "resting_contracts": round(ord_cnt, 2) if (exec_mode == "LIVE" and execution_style == "MAKER_POST_ONLY") else 0,
+            "committed_resting_cost_usd": notional_order_usd if (exec_mode == "LIVE" and execution_style == "MAKER_POST_ONLY") else 0.0,
+            "total_cost_usd": round(float(snap.get("base_budget_usd") or 100.0), 2),
+            "total_fee_usd": round(fee_usd, 4),
+            "open_exposure_usd": open_notional_usd,
+            "unrealized_pnl_usd": 0.0,
+            "realized_pnl_usd": realized_val,
+            "net_pnl_usd": round(realized_delta_pnl_usd, 2),
+            "roi_pct": round((realized_delta_pnl_usd / max(1.0, float(snap.get("base_budget_usd") or 100.0))) * 100.0, 2) if realized_val is not None else 0.0,
+            "status": rep_status,
+            "status_label_fa": status_lbl,
+            "exit_reason_fa": exit_reason,
+            "settlement_gold_price": sh_px if is_flattened else None,
+            "decision_log": [
+                f"KXAMZNPERP 32-Pattern Playbook: هفته {snap.get('week_monday')} تا {snap.get('week_friday')} · پترن {pb.get('pattern_code')} ({pb.get('category')})",
+                f"هدف روز {t_date}: {act_day.get('target_position_fa')} با اهرم {t_lev:.1f}x (سقف سخت <= 2.5x · بدون استاپ‌لاس)",
+                f"سایز ۰.۰۲ سهمی: قیمت سهم ${sh_px:,.2f} -> قیمت هر قرارداد ${c_px:.4f} -> سفارش {ord_side.upper()} به تعداد {ord_cnt:.2f} قرارداد ({client_order_id})",
+            ],
+        }
+
+        with self._file_lock:
+            reports = self._load_reports()
+            # Close any previous OPEN KXAMZNPERP report of the same execution_mode when position flips or flattens
+            for prev in reports:
+                if (
+                    str(prev.get("event_ticker") or "").upper() == PERP_MARKET_TICKER
+                    and str(prev.get("execution_mode") or "").upper() == exec_mode
+                    and str(prev.get("status") or "").upper() == "OPEN"
+                ):
+                    prev_dir = str(prev.get("predicted_dir") or "")
+                    if is_flattened or (prev_dir and prev_dir != pred_dir):
+                        prev_pnl = round(realized_delta_pnl_usd, 2) if is_flattened else _clean_num(prev.get("unrealized_pnl_usd"), 0.0, 2)
+                        prev["status"] = "SETTLED_WIN" if prev_pnl >= 0.0 else "SETTLED_LOSS"
+                        prev["status_label_fa"] = (
+                            f"تعدیل/چرخش پوزیشن KXAMZNPERP · PnL=${prev_pnl:+,.2f}"
+                        )
+                        prev["realized_pnl_usd"] = prev_pnl
+                        prev["net_pnl_usd"] = prev_pnl
+                        prev["unrealized_pnl_usd"] = 0.0
+                        prev["open_exposure_usd"] = 0.0
+                        prev["is_locked_final"] = True
+                        prev["closed_at_utc"] = now_iso
+                        prev["closed_at_et"] = now_et_str
+                        prev["updated_at_utc"] = now_iso
+                        prev["updated_at_et"] = now_et_str
+                        prev["exit_reason_fa"] = f"تطبیق Delta به هدف جدید ({act_day.get('target_position')} {t_lev:.1f}x) در {t_date}"
+            reports.insert(0, report_entry)
+            self._save_reports(reports)
+        return rep_id
 
     def execute_perp_delta_rebalance(
         self,
@@ -5651,14 +6401,23 @@ class AutoPilotScheduler:
         base_budget_usd: Optional[float] = None,
         preserve_aligned_hold: bool = True,
         custom_share_price: Optional[float] = None,
+        trigger_source: str = "MANUAL",
+        now_utc: Optional[datetime.datetime] = None,
     ) -> Dict[str, Any]:
         """
         Execute a single Simple Delta Rebalance step (`delta = target_contracts - current_contracts`)
         for `KXAMZNPERP` in either `DRY_RUN` (paper ledger with `0.02%` Maker fee) or `LIVE`
         (Kalshi Margin API Maker-First `post_only=True` with safe bounded limit fallback),
         dividing target dollar notional strictly by the `0.02`-share contract dollar price.
+
+        Includes strict Anti-Duplicate Idempotency and `afp`/`KXAMZNPERP` resting order isolation:
+        - If `abs(delta) < 0.01` or an active `afp` resting order on `KXAMZNPERP` already matches the target,
+          zero duplicate orders and zero unnecessary cancellations are sent.
+        - When target changes (e.g., Category 2 mid-week inflection or new week), prior unfilled resting orders
+          matching `ticker == 'KXAMZNPERP'` and `client_order_id` prefix `afp` are canceled first.
         """
         with self._cycle_thread_lock:
+            dt_now = now_utc or datetime.datetime.now(datetime.timezone.utc)
             cfg = self.get_config()
             eff_exec_mode = str(mode or cfg.get("execution_mode") or "DRY_RUN").strip().upper().replace("-", "_")
             if eff_exec_mode not in ("DRY_RUN", "LIVE"):
@@ -5710,9 +6469,26 @@ class AutoPilotScheduler:
                     contract_step=c_step,
                     preserve_aligned_hold=preserve_aligned_hold,
                 )
+                report_id_dry: Optional[str] = None
+                if res.get("executed") and isinstance(res.get("trade"), dict):
+                    tr = res["trade"]
+                    report_id_dry = self._record_perp_rebalance_report(
+                        snap=snap,
+                        delta_plan=res.get("delta_plan") or {},
+                        exec_mode="DRY_RUN",
+                        trigger_source=trigger_source,
+                        order_id=str(tr.get("order_id") or f"paper-perp-{uuid.uuid4().hex[:8]}"),
+                        client_order_id=str(tr.get("client_order_id") or f"{CLIENT_ORDER_ID_PREFIX}-paper-perp"),
+                        execution_style="PAPER_MAKER_0.02PCT",
+                        fee_usd=float(tr.get("fee_usd") or 0.0),
+                        realized_delta_pnl_usd=float(tr.get("realized_delta_pnl_usd") or 0.0),
+                        new_contracts=float(tr.get("new_contracts") or 0.0),
+                        now_utc=dt_now,
+                    )
                 self._push_event(
                     "INFO",
                     f"[DRY_RUN · {PERP_MARKET_TICKER}] {active_day['date']} ({pb['pattern_code']} · {pb['category']}): {res['message_fa']}",
+                    now_utc=dt_now,
                     timeframe="weekly",
                     target_date=str(active_day["date"]),
                     event_ticker=PERP_MARKET_TICKER,
@@ -5727,6 +6503,7 @@ class AutoPilotScheduler:
                 )
                 return {
                     "mode": "DRY_RUN",
+                    "report_id": report_id_dry,
                     **res,
                     "playbook": refreshed["playbook"],
                     "snapshot": refreshed,
@@ -5749,8 +6526,155 @@ class AutoPilotScheduler:
                     f"دسترسی Kalshi Margin/Perps روی حساب فعال نیست یا خطا رخ داد: {acct.get('error') or 'margin_disabled'}"
                 )
 
-            canceled_resting_ids: List[str] = []
+            clean_sign = 1 if int(active_day["target_sign"]) > 0 else (-1 if int(active_day["target_sign"]) < 0 else 0)
+            eff_lev = (
+                0.0
+                if clean_sign == 0
+                else round(min(PERP_MAX_SAFE_LEVERAGE, max(0.0, float(active_day["target_leverage"]))), 4)
+            )
+            cur_live_contracts = float(acct.get("current_contracts") or 0.0)
+
+            # Strict isolation filter: ONLY resting orders with ticker == "KXAMZNPERP" AND client_order_id starting with "afp"
+            afp_resting_orders: List[Dict[str, Any]] = []
             for ro in acct.get("resting_orders") or []:
+                ro_tkr = str(ro.get("ticker") or "").strip().upper()
+                ro_cid = str(ro.get("client_order_id") or "").strip()
+                ro_rem = float(ro.get("remaining_count") or 0.0)
+                if is_amzn_perp_ticker(ro_tkr) and has_amzn_afp_client_order_id(ro_cid) and ro_rem > 0.0:
+                    afp_resting_orders.append(ro)
+
+            resting_sides = {str(ro.get("side") or "").strip().lower() for ro in afp_resting_orders}
+            signed_resting_contracts = round(
+                sum(
+                    (
+                        float(ro.get("remaining_count") or 0.0)
+                        if str(ro.get("side") or "").strip().lower() == "bid"
+                        else -float(ro.get("remaining_count") or 0.0)
+                    )
+                    for ro in afp_resting_orders
+                ),
+                4,
+            )
+            projected_contracts = round(cur_live_contracts + signed_resting_contracts, 4)
+            live_target_st = self._load_live_perp_target_state()
+            same_saved_target = (
+                clean_sign != 0
+                and int(live_target_st.get("active_target_sign") or 0) == clean_sign
+                and abs(float(live_target_st.get("active_target_leverage") or 0.0) - eff_lev) < 1e-6
+                and abs(float(live_target_st.get("active_base_budget_usd") or 0.0) - eff_budget) < 1e-2
+            )
+
+            plan_on_filled = compute_perp_delta_rebalance(
+                target_sign=clean_sign,
+                base_budget_usd=eff_budget,
+                target_leverage=eff_lev,
+                share_price_usd=sh_px,
+                current_contracts=cur_live_contracts,
+                contract_size=c_size,
+                contract_price_usd=eff_c_px if eff_c_px > 0.0 else None,
+                contract_step=c_step,
+            )
+            if not plan_on_filled["ok"]:
+                return {
+                    "ok": False,
+                    "mode": "LIVE",
+                    "executed": False,
+                    "action": plan_on_filled["action"],
+                    "message_fa": plan_on_filled["reason_fa"],
+                    "canceled_resting_ids": [],
+                    "delta_plan": plan_on_filled,
+                    "playbook": pb,
+                    "snapshot": snap,
+                }
+
+            plan_on_projected = compute_perp_delta_rebalance(
+                target_sign=clean_sign,
+                base_budget_usd=eff_budget,
+                target_leverage=eff_lev,
+                share_price_usd=sh_px,
+                current_contracts=projected_contracts,
+                contract_size=c_size,
+                contract_price_usd=eff_c_px if eff_c_px > 0.0 else None,
+                contract_step=c_step,
+            )
+
+            # Guard 1: Active `afp` resting order on `KXAMZNPERP` already covers today's exact target -> do NOT cancel or duplicate!
+            if (
+                afp_resting_orders
+                and len(resting_sides) == 1
+                and plan_on_filled["should_trade"]
+                and (
+                    not plan_on_projected["should_trade"]
+                    or (
+                        preserve_aligned_hold
+                        and same_saved_target
+                        and abs(projected_contracts) >= c_step
+                        and (1 if projected_contracts > 0 else -1) == clean_sign
+                    )
+                )
+            ):
+                pending_oids = [str(ro.get("order_id") or "") for ro in afp_resting_orders if ro.get("order_id")]
+                msg_pending = (
+                    f"[LIVE · {PERP_MARKET_TICKER}] سفارش باز فعال با پیشوند {CLIENT_ORDER_ID_PREFIX} "
+                    f"({signed_resting_contracts:+.2f} قرارداد در انتظار) دقیقاً هم‌تراز هدف امروز است؛ سفارش تکراری ارسال نشد."
+                )
+                return {
+                    "ok": True,
+                    "mode": "LIVE",
+                    "executed": False,
+                    "action": "HOLD_RESTING_TARGET_PENDING",
+                    "message_fa": msg_pending,
+                    "pending_resting_order_ids": pending_oids,
+                    "canceled_resting_ids": [],
+                    "delta_plan": plan_on_projected,
+                    "playbook": pb,
+                    "snapshot": snap,
+                }
+
+            # Guard 2: No resting orders, and filled position is already at target (`abs(delta) < 0.01` or aligned hold preserved)
+            if not afp_resting_orders and (
+                not plan_on_filled["should_trade"]
+                or (
+                    preserve_aligned_hold
+                    and same_saved_target
+                    and abs(cur_live_contracts) >= c_step
+                    and (1 if cur_live_contracts > 0 else -1) == clean_sign
+                )
+            ):
+                hold_act = "HOLD" if not plan_on_filled["should_trade"] else "HOLD_ALIGNED"
+                hold_msg = (
+                    plan_on_filled["reason_fa"]
+                    if hold_act == "HOLD"
+                    else (
+                        f"روز هم‌جهت متوالی ({sign_to_position_label(clean_sign)} {eff_lev:.1f}x): "
+                        f"پوزیشن زنده فعلی ({cur_live_contracts:+.2f} قرارداد) بدون سفارش تکراری حفظ شد."
+                    )
+                )
+                self._save_live_perp_target_state(
+                    {
+                        "active_target_sign": clean_sign,
+                        "active_target_leverage": eff_lev,
+                        "active_base_budget_usd": eff_budget,
+                        "last_rebalance_date": str(active_day["date"]),
+                        "updated_at": dt_now.isoformat(),
+                    }
+                )
+                return {
+                    "ok": True,
+                    "mode": "LIVE",
+                    "executed": False,
+                    "action": hold_act,
+                    "message_fa": hold_msg,
+                    "canceled_resting_ids": [],
+                    "delta_plan": plan_on_filled,
+                    "playbook": pb,
+                    "snapshot": snap,
+                }
+
+            # Target changed (or stale resting orders remain when filled already at target):
+            # Cancel ONLY resting orders matching ticker == "KXAMZNPERP" and client_order_id prefix "afp"
+            canceled_resting_ids: List[str] = []
+            for ro in afp_resting_orders:
                 oid = str(ro.get("order_id") or "").strip()
                 if oid:
                     self.kalshi_manager.cancel_perp_order(oid)
@@ -5760,9 +6684,9 @@ class AutoPilotScheduler:
 
             cur_live_contracts = float(acct.get("current_contracts") or 0.0)
             plan = compute_perp_delta_rebalance(
-                target_sign=int(active_day["target_sign"]),
+                target_sign=clean_sign,
                 base_budget_usd=eff_budget,
-                target_leverage=float(active_day["target_leverage"]),
+                target_leverage=eff_lev,
                 share_price_usd=sh_px,
                 current_contracts=cur_live_contracts,
                 contract_size=c_size,
@@ -5771,6 +6695,15 @@ class AutoPilotScheduler:
             )
 
             if not plan["ok"] or not plan["should_trade"]:
+                self._save_live_perp_target_state(
+                    {
+                        "active_target_sign": clean_sign,
+                        "active_target_leverage": eff_lev,
+                        "active_base_budget_usd": eff_budget,
+                        "last_rebalance_date": str(active_day["date"]),
+                        "updated_at": dt_now.isoformat(),
+                    }
+                )
                 refreshed = self.build_weekly_perp_playbook_snapshot(
                     profile_id=profile_id,
                     target_date=str(active_day["date"]),
@@ -5796,6 +6729,34 @@ class AutoPilotScheduler:
                 count=float(plan["order_count"]),
                 snapshot=quote,
             )
+            self._save_live_perp_target_state(
+                {
+                    "active_target_sign": clean_sign,
+                    "active_target_leverage": eff_lev,
+                    "active_base_budget_usd": eff_budget,
+                    "last_rebalance_date": str(active_day["date"]),
+                    "updated_at": dt_now.isoformat(),
+                }
+            )
+            req_pl = live_order.get("request_payload") or {}
+            k_resp = live_order.get("kalshi_response") or {}
+            k_ord = k_resp.get("order") if isinstance(k_resp.get("order"), dict) else k_resp
+            live_oid = str(k_ord.get("order_id") or req_pl.get("client_order_id") or f"live-perp-{uuid.uuid4().hex[:8]}")
+            live_cid = str(req_pl.get("client_order_id") or f"{CLIENT_ORDER_ID_PREFIX}-perp")
+            est_fee = float(plan.get("estimated_maker_fee_usd") or round(float(plan["order_count"]) * max(eff_c_px, 0.0) * PERP_MAKER_FEE_RATE, 4))
+            report_id_live = self._record_perp_rebalance_report(
+                snap=snap,
+                delta_plan=plan,
+                exec_mode="LIVE",
+                trigger_source=trigger_source,
+                order_id=live_oid,
+                client_order_id=live_cid,
+                execution_style=str(live_order.get("execution_style") or "MAKER_POST_ONLY"),
+                fee_usd=est_fee,
+                realized_delta_pnl_usd=0.0,
+                new_contracts=float(plan.get("target_contracts") or 0.0),
+                now_utc=dt_now,
+            )
             msg_live = (
                 f"[LIVE · {PERP_MARKET_TICKER}] سفارش {plan['order_side']} به تعداد {plan['order_count_str']} قرارداد "
                 f"({live_order['execution_style']}) ثبت شد."
@@ -5803,6 +6764,7 @@ class AutoPilotScheduler:
             self._push_event(
                 "SUCCESS",
                 msg_live,
+                now_utc=dt_now,
                 timeframe="weekly",
                 target_date=str(active_day["date"]),
                 event_ticker=PERP_MARKET_TICKER,
@@ -5819,6 +6781,7 @@ class AutoPilotScheduler:
                 "ok": True,
                 "mode": "LIVE",
                 "executed": True,
+                "report_id": report_id_live,
                 "action": plan["action"],
                 "message_fa": msg_live,
                 "canceled_resting_ids": canceled_resting_ids,

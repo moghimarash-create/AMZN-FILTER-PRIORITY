@@ -47,6 +47,7 @@ from .asset_config import (
     WEEKLY_STRIKE_STEP_USD,
     assert_amzn_perp_ticker_isolation,
     assert_silver_ticker_isolation,
+    has_amzn_afp_client_order_id,
     is_amzn_perp_ticker,
     is_forbidden_foreign_client_order_id,
     is_silver_series_ticker,
@@ -6531,7 +6532,7 @@ class KalshiTradingManager:
                         continue
                     o_tkr = str(o.get("ticker") or "").strip().upper()
                     o_cid = str(o.get("client_order_id") or "").strip()
-                    if not is_amzn_perp_ticker(o_tkr) or is_forbidden_foreign_client_order_id(o_cid):
+                    if not is_amzn_perp_ticker(o_tkr) or not has_amzn_afp_client_order_id(o_cid):
                         continue
                     rem_cnt = float(o.get("remaining_count") or 0.0)
                     if rem_cnt <= 0.0:
@@ -6729,9 +6730,9 @@ class KalshiTradingManager:
         live_tkr = str(ord_obj.get("ticker") or "").strip().upper()
         live_cid = str(ord_obj.get("client_order_id") or "").strip()
         assert_amzn_perp_ticker_isolation(live_tkr)
-        if is_forbidden_foreign_client_order_id(live_cid):
+        if is_forbidden_foreign_client_order_id(live_cid) or not has_amzn_afp_client_order_id(live_cid):
             raise ValueError(
-                f"ایزولاسیون اکانت مشترک پرپ کالشی: سفارش '{oid}' دارای پیشوند سرویس دیگر ('{live_cid}') است و لغو آن مسدود شد."
+                f"ایزولاسیون اکانت مشترک پرپ کالشی: سفارش '{oid}' فاقد پیشوند اختصاصی '{CLIENT_ORDER_ID_PREFIX}' ('{live_cid}') است و لغو آن مسدود شد."
             )
 
         resp = self._request_kalshi(

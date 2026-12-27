@@ -3513,5 +3513,384 @@ def test_discovery_slots_atomic_disk_persistence_min_rows_5_reinit_and_ensemble_
         assert ap_ch2["id"] == "daily_discovery_2" and ap_ch2["min_rows"] == 3 and ap_ch2["min_samples"] == 3
 
 
+def test_autopilot_scheduler_kxamznperp_loop_idempotency_resting_cancel_and_min_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    End-to-end verification of 100% KXAMZNPERP unification:
+    1. Startup defaults remain `enabled=False` and `execution_mode="DRY_RUN"`, `/api/health` and `/api/autopilot/status`
+       report `KXAMZNPERP`, and `frontend/src/` contains zero legacy `KXAMZND` / `KXAMZNW` labels.
+    2. `AutoPilotScheduler.run_once_sync` NEVER calls legacy binary `_evaluate_timeframe_entry` (`KXAMZND`/`KXAMZNW`),
+       runs `PRE_AUTOPILOT` AMZN price sync guard before evaluation, and blocks orders on weekends, daily 17:00..18:04 ET
+       rollover, and full US market holidays (e.g. 2026-12-25 Christmas).
+    3. Saved per-slot `min_rows` (e.g. Slot 1 = 5, Slot 2 = 3) are honored inside `AutoPilotScheduler` `KXAMZNPERP`
+       evaluation without being overwritten by default 7.
+    4. Consecutive ticks on the same day/target are 100% idempotent in both `DRY_RUN` (`HOLD`/`HOLD_ALIGNED`) and `LIVE`
+       (`HOLD_RESTING_TARGET_PENDING` when an active `afp-*` resting order on `KXAMZNPERP` already covers target).
+    5. When the target changes, ONLY resting orders with `ticker == "KXAMZNPERP"` AND `client_order_id` starting with
+       `afp` are canceled before placing the new Maker-First order (foreign/non-`afp` orders are never touched).
+    """
+    # 0. Static audit: zero legacy KXAMZND / KXAMZNW labels anywhere in frontend/src/
+    frontend_src = Path(__file__).resolve().parents[1] / "frontend" / "src"
+    offending_refs: List[str] = []
+    for ts_file in sorted(frontend_src.rglob("*")):
+        if ts_file.is_file() and ts_file.suffix in (".ts", ".tsx"):
+            txt = ts_file.read_text(encoding="utf-8")
+            if "KXAMZND" in txt or "KXAMZNW" in txt:
+                offending_refs.append(str(ts_file.relative_to(frontend_src)))
+    assert offending_refs == [], f"Legacy KXAMZND/KXAMZNW labels remain in frontend/src: {offending_refs}"
+
+    data_dir = tmp_path / "data_perp_sched_unify"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
+
+    app = create_app(data_dir=data_dir)
+    ny_tz = ZoneInfo("America/New_York")
+
+    with TestClient(app) as client:
+        # 1. Startup defaults & health check
+        health = client.get("/api/health").json()
+        assert health["ok"] is True
+        assert health["execution_ticker"] == "KXAMZNPERP"
+        assert health["perp_ticker"] == "KXAMZNPERP"
+
+        st0 = client.get("/api/autopilot/status").json()
+        assert st0["ok"] is True
+        assert st0["active_ticker"] == "KXAMZNPERP"
+        assert st0["strategy_id"] == "KXAMZNPERP_WEEKLY_32_PLAYBOOK_V1"
+        assert st0["config"]["enabled"] is False
+        assert st0["config"]["execution_mode"] == "DRY_RUN"
+
+        # Upload 94-col AMZN dataset with settled + pending rows & weekly rows
+        xlsx_bytes = _build_94col_xlsx_bytes(
+            start_price=273.50,
+            settled_days=55,
+            pending_days=5,
+            include_weekly_rows=True,
+        )
+        r_up = client.post(
+            "/api/datasets/amzn/upload",
+            files={
+                "file": (
+                    "amzn_perp_sched.xlsx",
+                    xlsx_bytes,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert r_up.status_code == 200, r_up.text
+
+        # Configure distinct per-slot min_rows (Slot 1 = 5, Slot 2 = 3, Weekly Slot 1 = 5)
+        for cid, m_rows in (("daily_discovery_1", 5), ("daily_discovery_2", 3)):
+            r_sc = client.post(
+                "/api/priority-chains",
+                json={
+                    "timeframe": "daily",
+                    "chain_id": cid,
+                    "active_chain_id": "ens_ref3_aligned",
+                    "order_mode": "strict",
+                    "min_rows": m_rows,
+                    "steps": [{"col_key": "s19", "mode": "exact", "tolerance": 0.0, "enabled": True}],
+                },
+            )
+            assert r_sc.status_code == 200, r_sc.text
+
+        r_wc = client.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "weekly",
+                "chain_id": "weekly_discovery_1",
+                "active_chain_id": "weekly_ens_ref3_aligned",
+                "order_mode": "strict",
+                "min_rows": 5,
+                "steps": [{"col_key": "s19", "mode": "exact", "tolerance": 0.0, "enabled": True}],
+            },
+        )
+        assert r_wc.status_code == 200, r_wc.text
+
+        ap = app.state.autopilot
+
+        # Hard trap: legacy binary `_evaluate_timeframe_entry` MUST NEVER be invoked by AutoPilotScheduler!
+        def _forbid_legacy_binary_eval(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("Legacy KXAMZND/KXAMZNW _evaluate_timeframe_entry was called!")
+
+        monkeypatch.setattr(ap, "_evaluate_timeframe_entry", _forbid_legacy_binary_eval)
+
+        # Track PRE_AUTOPILOT price sync guard calls without hitting external Yahoo Finance
+        pre_autopilot_calls: List[bool] = []
+
+        def _fake_price_sync(*, now_utc: Any = None, is_pre_autopilot: bool = False) -> Dict[str, Any]:
+            pre_autopilot_calls.append(bool(is_pre_autopilot))
+            return {"ok": True, "updated": False, "reason": "UP_TO_DATE"}
+
+        if ap.price_updater is not None:
+            monkeypatch.setattr(ap.price_updater, "maybe_run_scheduled_or_pre_autopilot", _fake_price_sync)
+
+        # Mock deterministic KXAMZNPERP quote: AMZN share = $250.00 -> 0.02-share contract = $5.0000
+        fake_quote = {
+            "ok": True,
+            "api_reachable": True,
+            "api_error": None,
+            "ticker": "KXAMZNPERP",
+            "market_id": 101,
+            "status": "open",
+            "is_open": True,
+            "is_pre_open": False,
+            "contract_size": 0.02,
+            "minimum_quantity": 0.01,
+            "tick_size": 0.0001,
+            "fractional_trading_enabled": True,
+            "exchange_max_leverage": 4.9,
+            "hard_cap_leverage": 2.5,
+            "maker_fee_rate": 0.0002,
+            "contract_mark_price": 5.0000,
+            "share_price_usd": 250.00,
+            "best_bid_contract": 4.9990,
+            "best_ask_contract": 5.0010,
+            "best_bid_share": 249.95,
+            "best_ask_share": 250.05,
+            "price_source": "KALSHI_MARGIN_ORDERBOOK",
+            "kalshi_url": "https://kalshi.com/markets/kxamznperp",
+        }
+        monkeypatch.setattr(
+            ap.kalshi_manager,
+            "fetch_perp_market_snapshot",
+            lambda **_kwargs: dict(fake_quote),
+        )
+
+        prof, pq_path = ap._resolve_active_profile_and_parquet()
+        audit = ap.engine.get_dataset_audit(prof["id"], pq_path)
+        first_pending_iso = str(audit["first_pending_date"])
+        first_pending_dt = datetime.date.fromisoformat(first_pending_iso)
+        week_mon = first_pending_dt - datetime.timedelta(days=first_pending_dt.weekday())
+        prev_sun = week_mon - datetime.timedelta(days=1)
+        prev_sat = week_mon - datetime.timedelta(days=2)
+
+        # Verify per-slot saved min_rows are honored inside KXAMZNPERP snapshot evaluation
+        snap_check = ap.build_weekly_perp_playbook_snapshot(
+            profile_id="amzn",
+            target_date=week_mon.isoformat(),
+            base_budget_usd=100.0,
+        )
+        act_ctx = snap_check.get("active_day_context") or {}
+        member_min_rows = act_ctx.get("member_min_rows") or {}
+        assert member_min_rows.get("daily_discovery_1") == 5
+        assert member_min_rows.get("daily_discovery_2") == 3
+
+        # Enable Autopilot in DRY_RUN with $100 base budget
+        r_cfg = client.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "DRY_RUN",
+                "perp_base_budget_usd": 100.0,
+                "perp_block_mode": "TWO_WAY_FLIP",
+                "perp_zigzag_mode": "WEEKLY_TREND_OPEN",
+            },
+        )
+        assert r_cfg.status_code == 200, r_cfg.text
+
+        # 2. Closed-session & Full US Market Holiday guards: ZERO orders sent!
+        closed_test_times = [
+            # Saturday 12:00 ET
+            datetime.datetime(prev_sat.year, prev_sat.month, prev_sat.day, 12, 0, tzinfo=ny_tz),
+            # Sunday 17:30 ET (< 18:00 ET)
+            datetime.datetime(prev_sun.year, prev_sun.month, prev_sun.day, 17, 30, tzinfo=ny_tz),
+            # Sunday 18:02 ET (18:00..18:04 stabilization buffer)
+            datetime.datetime(prev_sun.year, prev_sun.month, prev_sun.day, 18, 2, tzinfo=ny_tz),
+            # Monday 17:30 ET (17:00..18:04 daily close/rollover buffer)
+            datetime.datetime(week_mon.year, week_mon.month, week_mon.day, 17, 30, tzinfo=ny_tz),
+            # Full US Market Holiday: Christmas Friday 2026-12-25 at 09:40 ET
+            datetime.datetime(2026, 12, 25, 9, 40, tzinfo=ny_tz),
+        ]
+        for dt_closed_et in closed_test_times:
+            res_closed = ap.run_once_sync(now_utc=dt_closed_et.astimezone(datetime.timezone.utc))
+            assert res_closed["entry_evaluated"] is False
+            assert res_closed["timeframes"]["perp"]["executed"] is False
+
+        assert ap.perp_ledger.load()["trades_count"] == 0
+
+        # 3. DRY_RUN active evaluation at Sunday 18:06 ET (for Monday) + consecutive-tick Idempotency at Monday 09:36 ET
+        sun_1806_utc = datetime.datetime(
+            prev_sun.year, prev_sun.month, prev_sun.day, 18, 6, tzinfo=ny_tz
+        ).astimezone(datetime.timezone.utc)
+        tick1_dry = ap.run_once_sync(now_utc=sun_1806_utc)
+        assert tick1_dry["entry_evaluated"] is True
+        assert any(pre_autopilot_calls), "PRE_AUTOPILOT price sync guard must run before evaluation"
+        perp_out1 = tick1_dry["timeframes"]["perp"]
+        assert perp_out1["ticker"] == "KXAMZNPERP"
+        assert perp_out1["active_date"] == week_mon.isoformat()
+        assert perp_out1["target_leverage"] <= 2.5
+
+        if perp_out1["target_leverage"] > 0:
+            assert perp_out1["executed"] is True
+            expected_abs_contracts = round((100.0 * float(perp_out1["target_leverage"])) / 5.0, 2)
+            assert abs(abs(float(perp_out1["target_contracts"])) - expected_abs_contracts) < 1e-6
+            assert ap.perp_ledger.load()["trades_count"] == 1
+
+            # Verify Tab 5 trade journal recorded the KXAMZNPERP execution
+            reps = client.get("/api/reports/daily").json()["reports"]
+            assert len(reps) >= 1
+            assert reps[0]["series_ticker"] == "KXAMZNPERP"
+            assert reps[0]["strategy_id"] == "KXAMZNPERP_WEEKLY_32_PLAYBOOK_V1"
+
+        # Consecutive tick on Monday 09:36 ET morning check -> ZERO duplicate trades!
+        mon_0936_utc = datetime.datetime(
+            week_mon.year, week_mon.month, week_mon.day, 9, 36, tzinfo=ny_tz
+        ).astimezone(datetime.timezone.utc)
+        trades_before_tick2 = ap.perp_ledger.load()["trades_count"]
+        tick2_dry = ap.run_once_sync(now_utc=mon_0936_utc)
+        assert tick2_dry["entry_evaluated"] is True
+        assert tick2_dry["timeframes"]["perp"]["executed"] is False
+        assert tick2_dry["timeframes"]["perp"]["action"] in ("HOLD", "HOLD_ALIGNED")
+        assert ap.perp_ledger.load()["trades_count"] == trades_before_tick2
+
+        # Verify unified /api/autopilot/status telemetry after scheduler tick
+        st_after = client.get("/api/autopilot/status").json()
+        pt = st_after["perp_telemetry"]
+        assert st_after["active_ticker"] == "KXAMZNPERP"
+        assert pt["ticker"] == "KXAMZNPERP"
+        assert pt["pattern_code"] == perp_out1["pattern_code"]
+        assert pt["category"] in ("TREND_HOLD", "BLOCK_INFLECTION", "ZIGZAG_WEEKLY_OPEN")
+        assert pt["next_check_et"] is not None
+
+        # 4. LIVE mode Idempotency with pending `afp-*` resting order & isolated cancellation on target change
+        live_state: Dict[str, Any] = {
+            "current_contracts": 0.0,
+            "raw_orders": [
+                # Foreign ticker order & non-afp order MUST NEVER be returned as afp resting or canceled!
+                {
+                    "order_id": "ord-foreign-btc",
+                    "client_order_id": "bfp-foreign-1",
+                    "ticker": "KXBTCPERP",
+                    "side": "bid",
+                    "price": "950.0000",
+                    "fill_count": "0.00",
+                    "remaining_count": "5.00",
+                },
+                {
+                    "order_id": "ord-manual-no-afp",
+                    "client_order_id": "manual-order-99",
+                    "ticker": "KXAMZNPERP",
+                    "side": "bid",
+                    "price": "4.9500",
+                    "fill_count": "0.00",
+                    "remaining_count": "10.00",
+                },
+            ],
+        }
+        placed_live_orders: List[Dict[str, Any]] = []
+        canceled_live_order_ids: List[str] = []
+
+        monkeypatch.setattr(
+            ap.kalshi_manager,
+            "get_public_status",
+            lambda: {"connected": True, "env": "prod", "masked_key_id": "test****"},
+        )
+
+        def _fake_fetch_perp_account_state() -> Dict[str, Any]:
+            # Mimics KalshiTradingManager.fetch_perp_account_state strict afp + KXAMZNPERP filter
+            from backend.asset_config import has_amzn_afp_client_order_id, is_amzn_perp_ticker
+
+            filtered_resting = [
+                o
+                for o in live_state["raw_orders"]
+                if is_amzn_perp_ticker(o.get("ticker")) and has_amzn_afp_client_order_id(o.get("client_order_id"))
+            ]
+            return {
+                "connected": True,
+                "margin_enabled": True,
+                "ticker": "KXAMZNPERP",
+                "settled_funds_usd": 1000.0,
+                "account_equity_usd": 1000.0,
+                "available_balance_usd": 1000.0,
+                "current_contracts": float(live_state["current_contracts"]),
+                "entry_contract_price": 5.0,
+                "unrealized_pnl_usd": 0.0,
+                "margin_used_usd": 0.0,
+                "resting_orders": filtered_resting,
+                "error": None,
+            }
+
+        def _fake_place_perp_maker_first_order(*, side: str, count: float, snapshot: Any = None, client_order_id: Any = None) -> Dict[str, Any]:
+            oid = f"ord-afp-{len(placed_live_orders) + 1}"
+            cid = client_order_id or f"afp-perp-test-{len(placed_live_orders) + 1}"
+            rec = {
+                "order_id": oid,
+                "client_order_id": cid,
+                "ticker": "KXAMZNPERP",
+                "side": side,
+                "price": "4.9990" if side == "bid" else "5.0010",
+                "fill_count": "0.00",
+                "remaining_count": f"{count:.2f}",
+            }
+            placed_live_orders.append(rec)
+            live_state["raw_orders"].append(rec)
+            return {
+                "ok": True,
+                "execution_style": "MAKER_POST_ONLY",
+                "request_payload": {"ticker": "KXAMZNPERP", "side": side, "count": f"{count:.2f}", "client_order_id": cid},
+                "kalshi_response": {"order": rec},
+            }
+
+        def _fake_cancel_perp_order(order_id: str) -> Dict[str, Any]:
+            target_ord = next((o for o in live_state["raw_orders"] if o["order_id"] == order_id), None)
+            assert target_ord is not None, f"Order {order_id} not found"
+            assert target_ord["ticker"] == "KXAMZNPERP", "Attempted to cancel non-KXAMZNPERP order!"
+            assert str(target_ord["client_order_id"]).startswith("afp"), "Attempted to cancel non-afp order!"
+            canceled_live_order_ids.append(order_id)
+            live_state["raw_orders"] = [o for o in live_state["raw_orders"] if o["order_id"] != order_id]
+            return {"ok": True, "canceled_order_id": order_id}
+
+        monkeypatch.setattr(ap.kalshi_manager, "fetch_perp_account_state", _fake_fetch_perp_account_state)
+        monkeypatch.setattr(ap.kalshi_manager, "place_perp_maker_first_order", _fake_place_perp_maker_first_order)
+        monkeypatch.setattr(ap.kalshi_manager, "cancel_perp_order", _fake_cancel_perp_order)
+
+        client.post(
+            "/api/autopilot/config",
+            json={
+                "enabled": True,
+                "execution_mode": "LIVE",
+                "perp_base_budget_usd": 100.0,
+            },
+        )
+
+        # LIVE Tick 1 (Monday 10:00 ET): submits 1 Maker-First `afp-*` resting order on KXAMZNPERP
+        mon_1000_utc = datetime.datetime(
+            week_mon.year, week_mon.month, week_mon.day, 10, 0, tzinfo=ny_tz
+        ).astimezone(datetime.timezone.utc)
+        live_tick1 = ap.run_once_sync(now_utc=mon_1000_utc)
+        assert live_tick1["timeframes"]["perp"]["executed"] is True
+        assert len(placed_live_orders) == 1
+        assert canceled_live_order_ids == []
+
+        # LIVE Tick 2 (Monday 10:05 ET while `ord-afp-1` is still resting on KXAMZNPERP for the exact same target):
+        # MUST NOT cancel or place a duplicate order!
+        mon_1005_utc = datetime.datetime(
+            week_mon.year, week_mon.month, week_mon.day, 10, 5, tzinfo=ny_tz
+        ).astimezone(datetime.timezone.utc)
+        live_tick2 = ap.run_once_sync(now_utc=mon_1005_utc)
+        assert live_tick2["timeframes"]["perp"]["executed"] is False
+        assert live_tick2["timeframes"]["perp"]["action"] == "HOLD_RESTING_TARGET_PENDING"
+        assert len(placed_live_orders) == 1
+        assert canceled_live_order_ids == []
+
+        # LIVE Tick 3: Target changes (base budget updated $100 -> $200):
+        # MUST cancel ONLY `ord-afp-1` (leaving `ord-foreign-btc` and `ord-manual-no-afp` untouched!) and place `ord-afp-2`
+        client.post("/api/autopilot/config", json={"perp_base_budget_usd": 200.0})
+        mon_1010_utc = datetime.datetime(
+            week_mon.year, week_mon.month, week_mon.day, 10, 10, tzinfo=ny_tz
+        ).astimezone(datetime.timezone.utc)
+        live_tick3 = ap.run_once_sync(now_utc=mon_1010_utc)
+        assert live_tick3["timeframes"]["perp"]["executed"] is True
+        assert canceled_live_order_ids == ["ord-afp-1"]
+        assert len(placed_live_orders) == 2
+        remaining_ids = {o["order_id"] for o in live_state["raw_orders"]}
+        assert "ord-foreign-btc" in remaining_ids
+        assert "ord-manual-no-afp" in remaining_ids
+        assert "ord-afp-2" in remaining_ids
+
+
 
 

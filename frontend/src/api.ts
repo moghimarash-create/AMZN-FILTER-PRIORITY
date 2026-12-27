@@ -645,14 +645,18 @@ export const api = {
   savePerpConfig(payload: {
     profile_id?: string;
     target_date?: string;
+    enabled?: boolean;
     perp_enabled?: boolean;
     perp_block_mode?: PerpBlockMode;
     perp_zigzag_mode?: PerpZigzagMode;
     perp_base_budget_usd?: number;
     execution_mode?: AutoPilotExecutionMode;
+    daily_chain_id?: string;
+    weekly_chain_id?: string;
   }): Promise<{
     ok: boolean;
     config: AutoPilotConfig;
+    status?: AutoPilotStatusResponse;
     snapshot: PerpPlaybookSnapshot;
     message: string;
   }> {

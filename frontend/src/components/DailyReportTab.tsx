@@ -23,12 +23,13 @@ import { api } from '../api';
 import {
   AutoPilotConfig,
   AutoPilotExecutionMode,
-  AutoPilotMinConsensus,
   AutoPilotStatusResponse,
-  DUAL_PULLBACK_BADGE_FA,
   DailyPositionReport,
   DailyReportLeg,
   DailyReportsKpiSummary,
+  PERP_AUTOPILOT_BADGE_FA,
+  PerpBlockMode,
+  PerpZigzagMode,
   PriorityChain,
   TimeframeMode,
 } from '../types';
@@ -255,6 +256,10 @@ export const DailyReportTab: React.FC<Props> = ({
     tranche1_weight: 0.6,
     anti_chase_max_atr: 0.6,
     gift_boost_atr: 0.25,
+    perp_enabled: true,
+    perp_block_mode: 'TWO_WAY_FLIP',
+    perp_zigzag_mode: 'WEEKLY_TREND_OPEN',
+    perp_base_budget_usd: 100.0,
   });
   const draftLoadedRef = useRef<boolean>(false);
 
@@ -395,14 +400,14 @@ export const DailyReportTab: React.FC<Props> = ({
         string,
         { action?: string; message?: string; report_id?: string }
       >;
-      const firstOutcome = tfOutcomes.daily || tfOutcomes.weekly;
+      const firstOutcome = tfOutcomes.perp || tfOutcomes.daily || tfOutcomes.weekly;
       if (firstOutcome?.report_id) {
         setExpandedReportId(firstOutcome.report_id);
       }
       notify(
         firstOutcome?.message ||
           (res.cycle?.reason as string) ||
-          'چرخه بررسی فوری اتوپایلوت با موفقیت اجرا شد.'
+          'چرخه تطبیق فوری KXAMZNPERP با موفقیت اجرا شد.'
       );
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در اجرای فوری اتوپایلوت', true);
@@ -541,14 +546,14 @@ export const DailyReportTab: React.FC<Props> = ({
         headerClassName="px-3.5 py-2.5 bg-gradient-to-l from-amber-50/90 via-slate-50 to-emerald-50/50 hover:bg-amber-100/50 transition-colors"
         bodyClassName="p-3.5 border-t border-amber-200 space-y-3.5"
         icon={<Bot className="h-4 w-4 text-amber-700" />}
-        title="🤖 مرکز فرماندهی و زمان‌بندی ربات اتوپایلوت (۱۰۰٪ خودکار بدون کلیک)"
+        title="🤖 مرکز فرماندهی و زمان‌بندی ربات اتوپایلوت KXAMZNPERP (پلی‌بوک ۳۲ پترن هفتگی)"
         summaryPills={
           <>
             <span
               data-testid="autopilot-strategy4-badge"
               className="inline-flex items-center gap-1 rounded-md border border-indigo-300 bg-indigo-50 text-indigo-950 px-2 py-0.5 text-[10px] font-extrabold"
             >
-              {statusData?.strategy_badge_fa || DUAL_PULLBACK_BADGE_FA}
+              {statusData?.strategy_badge_fa || PERP_AUTOPILOT_BADGE_FA}
             </span>
             <span
               data-testid="autopilot-status-pill"
@@ -602,252 +607,217 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
 
           <div className="rounded-lg bg-slate-800/90 border border-slate-700 px-3 py-2 flex flex-col gap-1">
-            <span className="text-[10px] text-slate-400 font-bold">وضعیت فعلی ربات پس‌زمینه</span>
-            <div className="flex items-center gap-2">
+            <span className="text-[10px] text-slate-400 font-bold">وضعیت فعلی ربات و قرارداد فعال</span>
+            <div className="flex flex-wrap items-center gap-1.5">
               <span
                 className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-[11px] font-extrabold border ${botActiveState.cls}`}
               >
                 <span className={`h-2 w-2 rounded-full ${botActiveState.dotCls}`} />
                 <span>{botActiveState.label}</span>
               </span>
+              <span className="rounded bg-amber-500/20 border border-amber-400/50 px-1.5 py-0.5 font-mono text-[10px] font-extrabold text-amber-300 ltr-num">
+                {statusData?.active_ticker || 'KXAMZNPERP'}
+              </span>
             </div>
           </div>
 
           <div className="rounded-lg bg-slate-800/90 border border-slate-700 px-3 py-2 flex flex-col gap-1">
-            <span className="text-[10px] text-slate-400 font-bold">زمان آخرین تیک زمان‌بند</span>
-            <div dir="ltr" className="font-mono text-xs font-bold text-sky-300 ltr-num">
+            <span className="text-[10px] text-slate-400 font-bold">آخرین تیک زمان‌بند / بررسی بعدی (ET)</span>
+            <div dir="ltr" className="font-mono text-[11px] font-bold text-sky-300 ltr-num">
               {statusData?.last_check_et || 'هنوز تیکی ثبت نشده'}
             </div>
+            <div
+              dir="ltr"
+              data-testid="autopilot-next-check-et"
+              className="font-mono text-[10px] font-bold text-amber-200 ltr-num"
+            >
+              Next: {statusData?.next_check_et || statusData?.perp_telemetry?.next_check_et || '—'}
+            </div>
           </div>
 
           <div className="rounded-lg bg-slate-800/90 border border-slate-700 px-3 py-2 flex flex-col gap-1">
-            <span className="text-[10px] text-slate-400 font-bold">وضعیت چرخه امروز</span>
+            <span className="text-[10px] text-slate-400 font-bold">وضعیت چرخه فعال KXAMZNPERP</span>
             <div className="text-xs font-extrabold text-emerald-300">
               {statusData?.today_cycle_label_fa || 'آماده بررسی'}
             </div>
           </div>
         </div>
 
-        {/* Phase 2.5 Live Anchor P0 + anchor_ticker, P0 Implied Cents, Live Implied Move $, & 2-Tranche Anti-Chase Strip */}
+        {/* Unified KXAMZNPERP 32-Pattern Weekly Playbook & Delta Rebalance Live Telemetry Strip */}
         {(() => {
-          const p2 = statusData?.phase2_telemetry;
-          const p0Cents = typeof p2?.p0_implied_cents === 'number' ? p2.p0_implied_cents : null;
-          const volSource = p2?.volatility_source || 'PARQUET_ATR_FALLBACK';
-          const isKalshiLive = volSource === 'KALSHI_LIVE_LADDER';
-          const liveMoveUsd =
-            typeof p2?.live_implied_move_usd === 'number'
-              ? p2.live_implied_move_usd
-              : p2?.atr_14d ?? 0.65;
-          const lockCents = p2?.p0_anti_chase_lock_cents ?? 68;
-          const unlockCents = p2?.p0_anti_chase_unlock_cents ?? 63;
-          const giftMinC = p2?.p0_gift_boost_min_cents ?? 18;
-          const giftMaxC = p2?.p0_gift_boost_max_cents ?? 38;
-          const favMove = p2?.favorable_move_atr ?? null;
-          const maxAtr = p2?.anti_chase_max_atr ?? configDraft.anti_chase_max_atr ?? 0.6;
-          const giftAtr = p2?.gift_boost_atr ?? configDraft.gift_boost_atr ?? 0.25;
-
-          const antiChaseActive =
-            Boolean(p2?.anti_chase_active) ||
-            (isKalshiLive && p0Cents !== null
-              ? p0Cents > lockCents
-              : favMove !== null && favMove > maxAtr);
-          const isGiftDiscount =
-            isKalshiLive && p0Cents !== null
-              ? p0Cents >= giftMinC && p0Cents <= giftMaxC
-              : favMove !== null && favMove <= -giftAtr;
-          const isShockBelow18 = isKalshiLive && p0Cents !== null && p0Cents < giftMinC;
-
-          // Card 2 badge color: emerald discount 18..38¢, sky normal 38..68¢, amber lock > 68¢ (rose if < 18¢ shock)
-          const p0BadgeCls =
-            p0Cents === null
-              ? 'bg-slate-100 text-slate-700 border-slate-300'
-              : p0Cents > lockCents || antiChaseActive
-              ? 'bg-amber-100 text-amber-950 border-amber-400'
-              : isGiftDiscount
+          const pt = statusData?.perp_telemetry;
+          const cat = pt?.category || '—';
+          const catBadgeCls =
+            cat === 'TREND_HOLD'
               ? 'bg-emerald-100 text-emerald-950 border-emerald-400'
-              : isShockBelow18
+              : cat === 'BLOCK_INFLECTION'
+              ? 'bg-indigo-100 text-indigo-950 border-indigo-400'
+              : cat === 'ZIGZAG_WEEKLY_OPEN'
+              ? 'bg-amber-100 text-amber-950 border-amber-400'
+              : 'bg-slate-100 text-slate-800 border-slate-300';
+          const tgtPos = pt?.target_position || 'FLAT';
+          const tgtPosCls =
+            tgtPos === 'LONG'
+              ? 'bg-emerald-100 text-emerald-950 border-emerald-400'
+              : tgtPos === 'SHORT'
               ? 'bg-rose-100 text-rose-950 border-rose-400'
-              : 'bg-sky-100 text-sky-950 border-sky-400';
-
-          const p0ZoneLabel =
-            p0Cents === null
-              ? 'در انتظار درونیابی تابلو...'
-              : p0Cents > lockCents || antiChaseActive
-              ? `🔒 کهربایی قفل (> ${lockCents}¢ · منتظر ≤ ${unlockCents}¢)`
-              : isGiftDiscount
-              ? `🎁 سبز تخفیف (${giftMinC}..${giftMaxC}¢ ➔ ورود ۱۰۰٪ Gift Boost)`
-              : isShockBelow18
-              ? `⚠️ شوک خبری (< ${giftMinC}¢ · عدم بوست)`
-              : `📘 آبی نرمال (${giftMaxC}..${lockCents}¢ · ورود پله‌ای ۶۰/۴۰)`;
+              : 'bg-slate-100 text-slate-800 border-slate-300';
+          const currContracts = typeof pt?.current_contracts === 'number' ? pt.current_contracts : 0;
+          const tgtContracts = typeof pt?.target_contracts === 'number' ? pt.target_contracts : 0;
+          const deltaContracts = typeof pt?.delta_contracts === 'number' ? pt.delta_contracts : 0;
 
           return (
             <div
-              data-testid="autopilot-phase2-telemetry-strip"
-              className="rounded-xl border border-cyan-300 bg-gradient-to-l from-cyan-50/70 via-white to-slate-50/80 p-3 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5 text-xs"
+              data-testid="autopilot-perp-telemetry-strip"
+              className="rounded-xl border border-amber-300 bg-gradient-to-l from-amber-50/80 via-white to-slate-50/90 p-3 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5 text-xs"
             >
-              {/* Card 1: Daily Anchor P0 + anchor_ticker */}
-              <div className="rounded-lg border border-cyan-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
-                <div className="flex items-center justify-between text-[10px] font-extrabold text-cyan-950">
-                  <span>⚓ لنگر روزانه آمازون P₀</span>
+              {/* Card 1: Active Week Pattern Code & Category */}
+              <div className="rounded-lg border border-amber-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between text-[10px] font-extrabold text-amber-950">
+                  <span>🧭 پترن هفته فعال KXAMZNPERP</span>
                   <span className="font-mono text-slate-500 ltr-num">
-                    {p2?.target_date || statusData?.today_et_date || '—'}
+                    {pt?.week_monday ? `${pt.week_monday} .. ${pt.week_friday || ''}` : '—'}
                   </span>
                 </div>
-                <div dir="ltr" className="flex items-baseline justify-between font-mono ltr-num">
+                <div className="flex items-center justify-between gap-1.5">
                   <span
-                    data-testid="phase2-anchor-p0"
-                    className="text-sm font-extrabold text-slate-950"
+                    dir="ltr"
+                    data-testid="perp-telemetry-pattern-code"
+                    className="rounded bg-slate-900 text-amber-300 px-2 py-0.5 font-mono text-sm font-extrabold tracking-wider ltr-num"
                   >
-                    {p2?.anchor_price_p0 ? `$${formatPrice(p2.anchor_price_p0)}` : 'در انتظار ۱۸:۰۵ ET'}
+                    {pt?.pattern_code || '—'}
                   </span>
-                  <span className="text-[10px] font-bold text-sky-800">
-                    {p2?.spot_price_now ? `Spot: $${formatPrice(p2.spot_price_now)}` : ''}
+                  <span
+                    dir="ltr"
+                    data-testid="perp-telemetry-category"
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-extrabold ltr-num ${catBadgeCls}`}
+                  >
+                    {cat}
                   </span>
                 </div>
-                <div
-                  dir="ltr"
-                  data-testid="phase2-anchor-ticker"
-                  className="text-[10px] font-mono font-bold text-indigo-900 ltr-num truncate"
-                  title={p2?.anchor_ticker || p2?.anchor_source || ''}
-                >
-                  {p2?.anchor_ticker
-                    ? `Ticker: ${p2.anchor_ticker}`
-                    : p2?.anchor_source
-                    ? `Source: ${p2.anchor_source}`
-                    : 'فایل: /app/data/daily_anchors.json'}
+                <div className="flex items-center justify-between text-[10px] text-slate-700 font-semibold truncate">
+                  <span className="truncate">{pt?.category_label_fa || 'در انتظار ارزیابی هفته فعال'}</span>
+                  {pt?.week_open_p0 ? (
+                    <span dir="ltr" className="font-mono font-bold text-slate-900 ltr-num shrink-0">
+                      P₀:${formatPrice(pt.week_open_p0)}
+                    </span>
+                  ) : null}
                 </div>
               </div>
 
-              {/* Card 2: Live Anchor Implied Probability (P0 Implied ¢) */}
-              <div className="rounded-lg border border-sky-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
-                <div className="flex items-center justify-between text-[10px] font-extrabold text-sky-950">
-                  <span>🎯 احتمال زنده لنگر (P₀ Implied ¢)</span>
-                  {p2?.predicted_dir && (
-                    <span
-                      className={`rounded px-1.5 py-0.2 font-mono text-[10px] font-extrabold ${
-                        p2.predicted_dir === 'UP'
-                          ? 'bg-emerald-100 text-emerald-900'
-                          : 'bg-rose-100 text-rose-900'
-                      }`}
-                    >
-                      {p2.predicted_dir}
+              {/* Card 2: Today's Target Direction & Leverage */}
+              <div className="rounded-lg border border-indigo-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between text-[10px] font-extrabold text-indigo-950">
+                  <span>🎯 جهت و اهرم هدف امروز</span>
+                  <span dir="ltr" className="font-mono text-slate-600 ltr-num">
+                    {pt?.active_date || statusData?.today_et_date || '—'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-1.5">
+                  <span
+                    data-testid="perp-telemetry-target-dir"
+                    className={`rounded border px-2 py-0.5 text-xs font-extrabold ${tgtPosCls}`}
+                  >
+                    {pt?.target_position_fa || tgtPos}
+                  </span>
+                  <span
+                    dir="ltr"
+                    data-testid="perp-telemetry-target-leverage"
+                    className="font-mono text-sm font-extrabold text-slate-950 ltr-num"
+                  >
+                    {(pt?.target_leverage ?? 0).toFixed(2)}x
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[10px] text-slate-600 font-semibold">
+                  <span>سقف سخت ≤ ۲.۵x · بدون استاپ‌لاس</span>
+                  {pt?.weekly_trend_dir && (
+                    <span dir="ltr" className="font-mono font-bold text-indigo-900 ltr-num">
+                      W:{pt.weekly_trend_dir} ({pt.weekly_vote_ratio_label || '—'})
                     </span>
                   )}
                 </div>
-                <div dir="ltr" className="flex items-baseline justify-between font-mono ltr-num">
-                  <span
-                    data-testid="phase2-p0-implied-cents"
-                    className={`rounded px-2 py-0.5 text-sm font-extrabold border ${p0BadgeCls}`}
-                  >
-                    {p0Cents !== null ? `${p0Cents.toFixed(1)}¢` : '— ¢'}
-                  </span>
-                  <span className="text-[10px] font-bold text-slate-500">
-                    Ref: 50.0¢ @ P₀
-                  </span>
-                </div>
-                <div className="text-[10px] text-slate-700 font-semibold truncate">
-                  {p0ZoneLabel}
-                </div>
               </div>
 
-              {/* Card 3: Live Ladder Implied Move ($) + Source Badge (KALSHI LIVE / ATR Fallback) */}
-              <div className="rounded-lg border border-indigo-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
-                <div className="flex items-center justify-between gap-1 text-[10px] font-extrabold text-indigo-950">
-                  <span className="truncate">📐 دامنه نوسان ضمنی تابلو (Live Implied Move $)</span>
+              {/* Card 3: Current Position vs 0.02-Share Target Contracts */}
+              <div className="rounded-lg border border-emerald-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between text-[10px] font-extrabold text-emerald-950">
+                  <span>⚖️ پوزیشن فعلی و قرارداد هدف (۰.۰۲ سهم)</span>
+                  <span dir="ltr" className="font-mono text-[10px] font-bold text-slate-500 ltr-num">
+                    {pt?.execution_mode || configDraft.execution_mode}
+                  </span>
+                </div>
+                <div dir="ltr" className="flex items-baseline justify-between font-mono ltr-num">
                   <span
-                    data-testid="phase2-volatility-source"
-                    className={`shrink-0 rounded px-1.5 py-0.2 font-mono text-[9px] font-extrabold border ltr-num ${
-                      isKalshiLive
-                        ? 'bg-emerald-100 text-emerald-950 border-emerald-400'
-                        : 'bg-cyan-100 text-cyan-950 border-cyan-300'
+                    data-testid="perp-telemetry-contracts"
+                    className="text-xs font-extrabold text-slate-950"
+                  >
+                    Curr: {currContracts >= 0 ? '+' : ''}
+                    {currContracts.toFixed(2)} ➔ Tgt: {tgtContracts >= 0 ? '+' : ''}
+                    {tgtContracts.toFixed(2)}
+                  </span>
+                  <span
+                    className={`rounded px-1.5 py-0.2 text-[10px] font-extrabold ${
+                      Math.abs(deltaContracts) < 0.01
+                        ? 'bg-slate-100 text-slate-700'
+                        : deltaContracts > 0
+                        ? 'bg-emerald-100 text-emerald-900'
+                        : 'bg-rose-100 text-rose-900'
                     }`}
                   >
-                    {isKalshiLive ? 'KALSHI LIVE' : 'ATR Fallback'}
+                    Δ {deltaContracts >= 0 ? '+' : ''}
+                    {deltaContracts.toFixed(2)}
                   </span>
                 </div>
-                <div dir="ltr" className="flex items-baseline justify-between font-mono ltr-num">
-                  <span
-                    data-testid="phase2-live-implied-move"
-                    className="text-sm font-extrabold text-slate-950"
-                  >
-                    ±${liveMoveUsd.toFixed(2)}
+                <div dir="ltr" className="flex items-center justify-between font-mono text-[10px] text-slate-600 font-bold ltr-num">
+                  <span>
+                    AMZN: {pt?.share_price_usd ? `$${formatPrice(pt.share_price_usd)}` : '—'}
                   </span>
-                  <span className="text-[10px] font-bold text-slate-600">
-                    ATR₁₄: ${(p2?.atr_14d ?? 4.50).toFixed(2)}
+                  <span>
+                    ۰.۰۲sh:{' '}
+                    {pt?.contract_price_usd ? `$${pt.contract_price_usd.toFixed(4)}` : '—'}
                   </span>
-                </div>
-                <div className="text-[10px] text-slate-600 font-semibold truncate">
-                  {isKalshiLive
-                    ? `نردبان زنده کالشی (${toPersianDigits(p2?.liquid_strikes_count ?? 2)} استرایک نقد · |K₂₅−K₇₅|×1.15)`
-                    : 'پشتیبان Tier-3 از ۱۴ روز تسویه‌شده Parquet آمازون'}
                 </div>
               </div>
 
-              {/* Card 4: Leg 1 ATM (~50¢) & Leg 2 Pullback Limit Live Status + Native Anti-Chase Guard */}
-              <div
-                data-testid="phase2-antichase-card"
-                className={`rounded-lg border px-3 py-2 flex flex-col justify-between gap-1 ${
-                  antiChaseActive
-                    ? 'border-amber-400 bg-amber-50/95 text-amber-950'
-                    : 'border-emerald-300 bg-emerald-50/60 text-slate-950'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1 text-[10px] font-extrabold">
-                  <span>🛡️ وضعیت پله ۱ / پله ۲ و ضدتعقیب</span>
+              {/* Card 4: Last Scheduler Action & Session Window */}
+              <div className="rounded-lg border border-sky-200 bg-white px-3 py-2 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between gap-1 text-[10px] font-extrabold text-sky-950">
+                  <span>⏱️ آخرین اقدام زمان‌بند و پنجره سشن</span>
                   <span
                     dir="ltr"
-                    data-testid="phase2-tranche-stage"
-                    className="rounded bg-white/90 border border-slate-300 text-slate-900 px-1.5 py-0.2 font-mono text-[9px] ltr-num"
-                  >
-                    {p2?.tranche_stage || 'NO_POSITION'}
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono ltr-num">
-                  <span className="rounded border border-teal-300 bg-teal-50 px-1.5 py-0.5 font-extrabold text-teal-950 truncate">
-                    {p2?.tranche1_label || 'پله ۱ · ATM (~50¢)'}:{' '}
-                    {p2?.leg1_status_label || p2?.tranche1_status || 'WAITING'}
-                    {p2 && p2.tranche1_cost_usd > 0 ? ` ($${p2.tranche1_cost_usd.toFixed(2)})` : ''}
-                  </span>
-                  <span
-                    data-testid="phase2-leg2-live-status"
-                    className={`rounded border px-1.5 py-0.5 font-extrabold truncate ${
-                      String(p2?.leg2_order_status || '').toUpperCase() === 'RESTING'
-                        ? 'border-amber-400 bg-amber-100 text-amber-950'
-                        : String(p2?.leg2_order_status || '').toUpperCase() === 'CANCELED'
-                        ? 'border-slate-300 bg-slate-200 text-slate-700'
-                        : String(p2?.leg2_order_status || '').toUpperCase() === 'FILLED' ||
-                          String(p2?.leg2_order_status || '').toUpperCase() === 'PARTIAL_CANCELED_1130'
-                        ? 'border-emerald-400 bg-emerald-100 text-emerald-950'
-                        : 'border-slate-200 bg-white text-slate-900'
+                    data-testid="perp-telemetry-window-slot"
+                    className={`rounded border px-1.5 py-0.2 font-mono text-[9px] font-extrabold ltr-num ${
+                      pt?.market_open
+                        ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
+                        : 'bg-slate-100 text-slate-700 border-slate-300'
                     }`}
                   >
-                    {p2?.leg2_status_label ||
-                      `${p2?.tranche2_label || 'پله ۲ · لیمیت پولبک'}: ${
-                        p2?.tranche2_status || 'WAITING'
-                      }`}
+                    {pt?.window_slot || 'STANDBY'}
                   </span>
                 </div>
                 <div
                   dir="ltr"
-                  className={`text-[10px] font-mono font-extrabold ltr-num flex items-center justify-between ${
-                    antiChaseActive ? 'text-amber-950' : 'text-emerald-900'
-                  }`}
+                  data-testid="perp-telemetry-last-action"
+                  className="font-mono text-xs font-extrabold text-slate-950 ltr-num truncate"
                 >
-                  <span>
-                    {antiChaseActive ? '⛔ LOCKED (Anti-Chase)' : '✅ Anti-Chase Ready'}
-                  </span>
-                  <span>
-                    Lock &gt; {lockCents}¢ | Unlock ≤ {unlockCents}¢
-                  </span>
+                  {pt?.last_scheduler_action || 'STANDBY'}
+                </div>
+                <div
+                  className="text-[10px] text-slate-700 font-semibold truncate"
+                  title={pt?.last_scheduler_message_fa || pt?.window_reason_fa || ''}
+                >
+                  {pt?.last_scheduler_message_fa ||
+                    pt?.window_reason_fa ||
+                    'سشن پرپ: یکشنبه ۱۸:۰۰ تا جمعه ۱۷:۰۰ ET'}
                 </div>
               </div>
             </div>
           );
         })()}
 
-        {/* Settings Form Grid */}
+        {/* Unified KXAMZNPERP Settings Form Grid (Synced 100% with Tab 2 Single Source of Truth) */}
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 text-xs">
-          {/* Col 1: Master Switch + Mode + Horizons */}
+          {/* Col 1: Master Switch + Mode + Isolated KXAMZNPERP Info */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="font-extrabold text-slate-900">۱. روشن / خاموش و حالت اجرا</span>
@@ -907,49 +877,30 @@ export const DailyReportTab: React.FC<Props> = ({
 
             {configDraft.execution_mode === 'LIVE' && !statusData?.kalshi_connected && (
               <div className="rounded-md bg-rose-50 border border-rose-300 px-2 py-1 text-[10px] font-bold text-rose-800">
-                ⚠️ کلید Kalshi API هنوز متصل نیست؛ ابتدا کلید حساب را در پنل کالشی ثبت کنید.
+                ⚠️ کلید Kalshi API هنوز متصل نیست؛ از تب ۲ (اجرای خودکار) کلید حساب را متصل کنید.
               </div>
             )}
 
-            <div className="pt-1 border-t border-slate-200 flex flex-col gap-1.5">
-              <span className="text-[11px] font-bold text-slate-700">افق‌های فعال شکار آمازون:</span>
-              <div className="flex flex-wrap items-center gap-3">
-                <label className="inline-flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={configDraft.daily_enabled}
-                    onChange={(e) =>
-                      setConfigDraft((prev) => ({ ...prev, daily_enabled: e.target.checked }))
-                    }
-                    data-testid="autopilot-daily-checkbox"
-                    className="accent-cyan-700 h-3.5 w-3.5"
-                  />
-                  <span>روزانه (KXAMZND)</span>
-                </label>
-
-                <label className="inline-flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={configDraft.weekly_enabled}
-                    onChange={(e) =>
-                      setConfigDraft((prev) => ({ ...prev, weekly_enabled: e.target.checked }))
-                    }
-                    data-testid="autopilot-weekly-checkbox"
-                    className="accent-indigo-700 h-3.5 w-3.5"
-                  />
-                  <span>هفتگی (KXAMZNW)</span>
-                </label>
+            <div className="pt-1.5 border-t border-slate-200 space-y-1 text-[10px] text-slate-700">
+              <div className="flex items-center justify-between font-bold">
+                <span>قرارداد دائمی هدف:</span>
+                <span className="rounded bg-amber-100 border border-amber-300 px-1.5 py-0.5 font-mono font-extrabold text-amber-950 ltr-num">
+                  KXAMZNPERP · afp-*
+                </span>
+              </div>
+              <div className="text-slate-600 font-semibold leading-snug">
+                سشن معاملاتی: یکشنبه ۱۸:۰۰ تا جمعه ۱۷:۰۰ ET (بازبینی ۱۸:۰۵ عصر، ۰۹:۳۵ صبح و نظارت دوره‌ای با گارد PRE_AUTOPILOT)
               </div>
             </div>
           </div>
 
-          {/* Col 2: Reference Formula Selectors */}
+          {/* Col 2: Reference Formula Selectors (honoring per-slot saved min_rows) */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
-            <div className="font-extrabold text-slate-900">۲. فرمول مرجع تصمیم‌گیری (بدون نشت داده)</div>
+            <div className="font-extrabold text-slate-900">۲. فرمول‌های مرجع پلی‌بوک (با حفظ min_rows اسلات‌ها)</div>
 
             <div className="space-y-1">
               <label className="block text-[11px] font-bold text-slate-700">
-                فرمول افق روزانه (DAILY ↔ KXAMZND):
+                فرمول افق روزانه (DAILY ← نقشه ۵روزه KXAMZNPERP):
               </label>
               <select
                 value={configDraft.daily_chain_id}
@@ -957,7 +908,7 @@ export const DailyReportTab: React.FC<Props> = ({
                   setConfigDraft((prev) => ({ ...prev, daily_chain_id: e.target.value }))
                 }
                 data-testid="autopilot-daily-chain-select"
-                className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 text-[11px] font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-cyan-600"
+                className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 text-[11px] font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-amber-600"
               >
                 {renderChainOptions(dailyChains, false)}
               </select>
@@ -965,7 +916,7 @@ export const DailyReportTab: React.FC<Props> = ({
 
             <div className="space-y-1">
               <label className="block text-[11px] font-bold text-slate-700">
-                فرمول افق هفتگی (WEEKLY ↔ KXAMZNW):
+                فرمول افق هفتگی (WEEKLY ← ترند هفتگی KXAMZNPERP):
               </label>
               <select
                 value={configDraft.weekly_chain_id}
@@ -978,63 +929,103 @@ export const DailyReportTab: React.FC<Props> = ({
                 {renderChainOptions(weeklyChains, true)}
               </select>
             </div>
+
+            <div className="rounded-md bg-amber-50/80 border border-amber-200 px-2 py-1 text-[10px] font-semibold text-amber-950">
+              در ارزیابی خودکار هر اسلات (کشف ۱ و کشف ۲)، دقیقاً از <span className="font-mono">min_rows</span> ذخیره‌شده همان اسلات در سرور استفاده می‌شود.
+            </div>
           </div>
 
-          {/* Col 3: Entry Window (ET) & Minimum Consensus */}
+          {/* Col 3: 32-Pattern Playbook Modes (Category 2 & Category 3 — Synced with Tab 2) */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
-            <div className="font-extrabold text-slate-900">۳. پنجره زمانی ورود (ET) و گیت توافق</div>
+            <div className="font-extrabold text-slate-900">۳. مدهای پلی‌بوک ۳۲ پترن هفتگی (همگام با تب ۲)</div>
 
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="space-y-1">
+              <label className="block text-[11px] font-bold text-indigo-900">
+                مد دسته ۲ (۱۰ پترن بلوکی دوفازی مثل DDUUU):
+              </label>
+              <select
+                value={configDraft.perp_block_mode ?? 'TWO_WAY_FLIP'}
+                onChange={(e) =>
+                  setConfigDraft((prev) => ({
+                    ...prev,
+                    perp_block_mode: e.target.value as PerpBlockMode,
+                  }))
+                }
+                data-testid="autopilot-perp-block-mode"
+                className="h-8 w-full rounded-lg border border-indigo-300 bg-white px-2 text-[11px] font-bold text-slate-900"
+              >
+                <option value="TWO_WAY_FLIP">دوطرفه بلوکی (Flip 2+3 · بلوک مخالف ≥۲ روز = ۱.۵x)</option>
+                <option value="ONE_WAY_WAIT">تک‌جهته (صبر نقد ۰.۰x در پولبک ← ورود در موج اصلی)</option>
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-[11px] font-bold text-amber-900">
+                مد دسته ۳ (پترن‌های زیگزاگ مثل UDUDU و UDUD):
+              </label>
+              <select
+                value={configDraft.perp_zigzag_mode ?? 'WEEKLY_TREND_OPEN'}
+                onChange={(e) =>
+                  setConfigDraft((prev) => ({
+                    ...prev,
+                    perp_zigzag_mode: e.target.value as PerpZigzagMode,
+                  }))
+                }
+                data-testid="autopilot-perp-zigzag-mode"
+                className="h-8 w-full rounded-lg border border-amber-300 bg-white px-2 text-[11px] font-bold text-slate-900"
+              >
+                <option value="WEEKLY_TREND_OPEN">
+                  ورود واحد با ترند هفتگی از اوپن P₀ (۳/۳=۲.۰x ، ۲/۳=۱.۰x)
+                </option>
+                <option value="NO_TRADE">عدم معامله در هفته‌های زیگزاگ (NO_TRADE · ۰.۰x)</option>
+              </select>
+            </div>
+
+            <div className="rounded-md bg-emerald-50/80 border border-emerald-200 px-2 py-1 text-[10px] font-semibold text-emerald-950">
+              دسته ۱ (۱۲ پترن روند خالص ۵-۰ و ۴-۱): نگهداری یکسره در جهت غالب هفته با اهرم ۲.۵x یا ۲.۰x.
+            </div>
+          </div>
+
+          {/* Col 4: Perp Base Margin Budget ($), Poll Interval, & Hard Leverage Safety */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+            <div className="font-extrabold text-slate-900">۴. بودجه پایه مارجین پرپ ($) و تیک نظارت</div>
+
+            <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
-                  شروع (ET)
+                <label className="block text-[10px] font-bold text-amber-900 mb-0.5">
+                  بودجه پایه پرپ ($)
                 </label>
                 <input
                   dir="ltr"
-                  type="text"
-                  value={configDraft.entry_window_start_et}
-                  onChange={(e) =>
+                  type="number"
+                  min={10}
+                  max={100000}
+                  step="10"
+                  value={configDraft.perp_base_budget_usd ?? 100}
+                  onChange={(e) => {
+                    const v = Math.max(10, Number(e.target.value) || 100);
                     setConfigDraft((prev) => ({
                       ...prev,
-                      entry_window_start_et: e.target.value,
-                    }))
-                  }
-                  placeholder="20:00"
-                  data-testid="autopilot-window-start-input"
-                  className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
+                      perp_base_budget_usd: v,
+                      weekly_max_budget_usd: v,
+                    }));
+                  }}
+                  data-testid="autopilot-perp-budget-input"
+                  title="بودجه پایه مارجین دلاری KXAMZNPERP (همگام با تب ۲)"
+                  className="h-8 w-full rounded-lg border border-amber-400 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
                 />
               </div>
 
               <div>
-                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
-                  پایان (ET)
-                </label>
-                <input
-                  dir="ltr"
-                  type="text"
-                  value={configDraft.entry_window_cutoff_et}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      entry_window_cutoff_et: e.target.value,
-                    }))
-                  }
-                  placeholder="15:45"
-                  data-testid="autopilot-window-cutoff-input"
-                  className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
-                  تیک (ثانیه)
+                <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
+                  تیک زمان‌بند (ثانیه)
                 </label>
                 <input
                   dir="ltr"
                   type="number"
                   min={5}
                   max={3600}
-                  step="1"
+                  step="5"
                   value={configDraft.poll_interval_sec}
                   onChange={(e) =>
                     setConfigDraft((prev) => ({
@@ -1042,279 +1033,38 @@ export const DailyReportTab: React.FC<Props> = ({
                       poll_interval_sec: Math.max(5, Number(e.target.value) || 60),
                     }))
                   }
+                  data-testid="autopilot-poll-interval-input"
                   className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
                 />
               </div>
             </div>
 
-            {(() => {
-              const parseMins = (s: string): number | null => {
-                const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec((s || '').trim());
-                return m ? Number(m[1]) * 60 + Number(m[2]) : null;
-              };
-              const sMins = parseMins(configDraft.entry_window_start_et);
-              const cMins = parseMins(configDraft.entry_window_cutoff_et);
-              if (sMins !== null && cMins !== null && sMins > cMins) {
-                if (sMins >= 18 * 60) {
-                  return (
-                    <div
-                      data-testid="autopilot-overnight-window-hint"
-                      className="rounded-md bg-indigo-50 border border-indigo-200 px-2 py-1 text-[10px] font-bold text-indigo-900"
-                    >
-                      🌙 پنجره شبِ قبل (T-1 → T): از{' '}
-                      <span className="font-mono ltr-num">{configDraft.entry_window_start_et}</span> عصر روز قبل تا{' '}
-                      <span className="font-mono ltr-num">{configDraft.entry_window_cutoff_et}</span> روز هدف (ET)
-                    </div>
-                  );
-                }
-                return (
-                  <div className="rounded-md bg-rose-50 border border-rose-300 px-2 py-1 text-[10px] font-bold text-rose-800">
-                    ⚠️ برای پنجره شبِ قبل (T-1 → T)، ساعت شروع باید از ۱۸:۰۰ ET به بعد باشد.
-                  </div>
-                );
-              }
-              return null;
-            })()}
+            <div className="text-[10px] text-slate-700 font-semibold leading-snug">
+              ارزش پوزیشن با اهرم سقف ۲.۵x:{' '}
+              <b className="font-mono ltr-num text-amber-900">
+                ${((configDraft.perp_base_budget_usd ?? 100) * 2.5).toFixed(2)}
+              </b>{' '}
+              | هر قرارداد = <b className="font-mono ltr-num">0.02 AMZN</b>
+            </div>
 
-            <div className="space-y-1">
-              <label className="block text-[11px] font-bold text-slate-700">
-                حداقل قدرت توافق مجاز برای شلیک سفارش:
-              </label>
-              <select
-                value={configDraft.min_consensus_level}
+            <label className="flex items-center gap-1.5 font-bold text-slate-700 cursor-pointer pt-0.5 text-[11px]">
+              <input
+                type="checkbox"
+                checked={configDraft.auto_sync_sheets}
                 onChange={(e) =>
                   setConfigDraft((prev) => ({
                     ...prev,
-                    min_consensus_level: e.target.value as AutoPilotMinConsensus,
+                    auto_sync_sheets: e.target.checked,
                   }))
                 }
-                data-testid="autopilot-min-consensus-select"
-                className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 text-[11px] font-bold text-slate-900"
-              >
-                <option value="CAUTIOUS">حداقل ۲ از ۳ یا ۳ از ۵ (CAUTIOUS · پیشنهادی)</option>
-                <option value="STRONG">حداقل ۴ از ۵ یا توافق کامل ۳ از ۳ (STRONG)</option>
-                <option value="FULL">فقط توافق کامل ۳ از ۳ یا ۵ از ۵ (FULL)</option>
-                <option value="ANY">بدون محدودیت توافق (ANY · با ضریب دفاعی)</option>
-              </select>
-            </div>
-          </div>
-
-          {/* Col 4: Daily $50 & Weekly $100 Budgets, Min Net Edge, 2-Tranche & Anti-Chase Safety Switches */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
-            <div className="font-extrabold text-slate-900">۴. بودجه روزانه ($50) / هفتگی ($100) و محافظ ATR</div>
-
-            <div className="grid grid-cols-3 gap-1.5">
-              <div>
-                <label className="block text-[10px] font-bold text-cyan-800 mb-0.5">
-                  بودجه روزانه ($)
-                </label>
-                <input
-                  dir="ltr"
-                  type="number"
-                  min={1}
-                  step="1"
-                  value={configDraft.max_budget_usd}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      max_budget_usd: Math.max(1, Number(e.target.value) || 50),
-                    }))
-                  }
-                  data-testid="autopilot-max-budget-input"
-                  title="بودجه پایه هر مارکت روزانه KXAMZND (توافق ۳/۳ = ۱۰۰٪ · ۲/۳ = ۵۰٪)"
-                  className="h-8 w-full rounded-lg border border-cyan-400 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-bold text-indigo-800 mb-0.5">
-                  بودجه هفتگی ($)
-                </label>
-                <input
-                  dir="ltr"
-                  type="number"
-                  min={1}
-                  step="1"
-                  value={configDraft.weekly_max_budget_usd ?? 100}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      weekly_max_budget_usd: Math.max(1, Number(e.target.value) || 100),
-                    }))
-                  }
-                  data-testid="autopilot-weekly-max-budget-input"
-                  title="بودجه پایه هر مارکت هفتگی KXAMZNW (توافق ۳/۳ = ۱۰۰٪ = $100 · ۲/۳ = ۵۰٪ = $50)"
-                  className="h-8 w-full rounded-lg border border-indigo-400 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
-                  Min Edge (¢)
-                </label>
-                <input
-                  dir="ltr"
-                  type="number"
-                  min={0}
-                  max={95}
-                  step="0.5"
-                  value={configDraft.min_net_edge_cents}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      min_net_edge_cents: Math.max(0, Number(e.target.value) || 0),
-                    }))
-                  }
-                  data-testid="autopilot-min-edge-input"
-                  className="h-8 w-full rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs font-extrabold text-center ltr-num"
-                />
-              </div>
-            </div>
-            <div className="text-[10px] text-slate-600 font-semibold leading-snug">
-              روزانه <span className="font-mono">KXAMZND</span>:{' '}
-              <b className="font-mono ltr-num text-cyan-800">
-                3/3=${configDraft.max_budget_usd.toFixed(0)} · 2/3=${(configDraft.max_budget_usd * 0.5).toFixed(0)}
-              </b>{' '}
-              | هفتگی <span className="font-mono">KXAMZNW</span>:{' '}
-              <b className="font-mono ltr-num text-indigo-800">
-                3/3=${(configDraft.weekly_max_budget_usd ?? 100).toFixed(0)} · 2/3=$
-                {((configDraft.weekly_max_budget_usd ?? 100) * 0.5).toFixed(0)}
-              </b>
-            </div>
-
-            <div className="grid grid-cols-3 gap-1.5">
-              <div>
-                <label className="block text-[9px] font-bold text-slate-600 mb-0.5">
-                  وزن قسط ۱
-                </label>
-                <input
-                  dir="ltr"
-                  type="number"
-                  min={0.1}
-                  max={0.9}
-                  step="0.05"
-                  value={configDraft.tranche1_weight ?? 0.6}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      tranche1_weight: Math.min(0.9, Math.max(0.1, Number(e.target.value) || 0.6)),
-                    }))
-                  }
-                  data-testid="autopilot-tranche1-weight-input"
-                  className="h-7 w-full rounded-md border border-slate-300 bg-white px-1.5 font-mono text-[11px] font-extrabold text-center ltr-num"
-                />
-              </div>
-              <div>
-                <label className="block text-[9px] font-bold text-slate-600 mb-0.5">
-                  Anti-Chase ATR
-                </label>
-                <input
-                  dir="ltr"
-                  type="number"
-                  min={0.1}
-                  max={5}
-                  step="0.05"
-                  value={configDraft.anti_chase_max_atr ?? 0.6}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      anti_chase_max_atr: Math.max(0.1, Number(e.target.value) || 0.6),
-                    }))
-                  }
-                  data-testid="autopilot-antichase-atr-input"
-                  className="h-7 w-full rounded-md border border-slate-300 bg-white px-1.5 font-mono text-[11px] font-extrabold text-center ltr-num"
-                />
-              </div>
-              <div>
-                <label className="block text-[9px] font-bold text-slate-600 mb-0.5">
-                  Gift Boost ATR
-                </label>
-                <input
-                  dir="ltr"
-                  type="number"
-                  min={0.05}
-                  max={3}
-                  step="0.05"
-                  value={configDraft.gift_boost_atr ?? 0.25}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      gift_boost_atr: Math.max(0.05, Number(e.target.value) || 0.25),
-                    }))
-                  }
-                  data-testid="autopilot-gift-atr-input"
-                  className="h-7 w-full rounded-md border border-slate-300 bg-white px-1.5 font-mono text-[11px] font-extrabold text-center ltr-num"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1 pt-0.5 text-[11px]">
-              <label className="flex items-center gap-1.5 font-bold text-amber-950 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={configDraft.anchor_two_tranche_enabled ?? true}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      anchor_two_tranche_enabled: e.target.checked,
-                    }))
-                  }
-                  data-testid="autopilot-two-tranche-checkbox"
-                  className="accent-amber-600 h-3.5 w-3.5"
-                />
-                <span>ورود دوپله‌ای لنگرمحور (۶۰٪ شب + ۴۰٪ لندن/COMEX) + قفل Anti-Chase</span>
-              </label>
-
-              <label className="flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={configDraft.consensus_sizing_enabled}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      consensus_sizing_enabled: e.target.checked,
-                    }))
-                  }
-                  className="accent-emerald-600 h-3.5 w-3.5"
-                />
-                <span>ضریب سایز هوشمند توافق (1.00x / 0.80x / 0.50x)</span>
-              </label>
-
-              <label className="flex items-center gap-1.5 font-bold text-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={configDraft.auto_tp_enabled}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      auto_tp_enabled: e.target.checked,
-                    }))
-                  }
-                  className="accent-amber-600 h-3.5 w-3.5"
-                />
-                <span>ثبت خودکار خروج Free-Roll و سقف محافظ سود (۷۸¢–۹۰¢)</span>
-              </label>
-
-              <label className="flex items-center gap-1.5 font-bold text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={configDraft.auto_sync_sheets}
-                  onChange={(e) =>
-                    setConfigDraft((prev) => ({
-                      ...prev,
-                      auto_sync_sheets: e.target.checked,
-                    }))
-                  }
-                  className="accent-sky-600 h-3.5 w-3.5"
-                />
-                <span>همگام‌سازی خودکار روزانه Google Sheet</span>
-              </label>
-            </div>
+                className="accent-sky-600 h-3.5 w-3.5"
+              />
+              <span>همگام‌سازی خودکار روزانه Google Sheet</span>
+            </label>
 
             <div className="rounded-lg border border-indigo-200 bg-indigo-50/75 px-2.5 py-1.5 text-[10px] font-bold text-indigo-950 leading-relaxed">
-              پله ۱: <span className="font-mono ltr-num">ATM [38¢–64¢]</span> بدون TP · پله ۲:{' '}
-              <span className="font-mono ltr-num">Resting Limit [35¢–48¢]</span> · انقضا{' '}
-              <span className="font-mono ltr-num">11:30 ET</span>
+              سقف سخت اهرم: <span className="font-mono ltr-num">≤ 2.5x</span> (زیر سقف ۴.۹x کالشی) · استاپ‌لاس:{' '}
+              <span className="font-mono ltr-num">۰</span> · اجرای <span className="font-mono ltr-num">Maker-First (0.02%)</span>
             </div>
           </div>
         </div>
@@ -1330,7 +1080,7 @@ export const DailyReportTab: React.FC<Props> = ({
               className="h-9 px-4 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs disabled:opacity-50"
             >
               <Save className="h-4 w-4" />
-              <span>{isSavingConfig ? 'در حال ذخیره...' : '💾 ذخیره تنظیمات اتوپایلوت'}</span>
+              <span>{isSavingConfig ? 'در حال ذخیره...' : '💾 ذخیره تنظیمات اتوپایلوت KXAMZNPERP'}</span>
             </button>
 
             <button
@@ -1346,7 +1096,7 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
 
           <div className="text-[11px] text-slate-600 font-semibold">
-            قفل ضدتکرار قطعی فعال است: هر رویداد کالشی حداکثر یک‌بار در روز هدف معامله می‌شود.
+            قفل ضدتکرار Idempotency فعال است: فقط هنگام تغییر هدف (|Δ| ≥ 0.01) و منحصراً روی KXAMZNPERP با پیشوند afp سفارش ثبت می‌شود.
           </div>
         </div>
 
@@ -1527,7 +1277,7 @@ export const DailyReportTab: React.FC<Props> = ({
               data-testid="daily-report-table-strategy4-badge"
               className="rounded border border-indigo-300 bg-indigo-50 text-indigo-950 px-2 py-0.5 text-[10px] font-extrabold"
             >
-              {statusData?.strategy_badge_fa || DUAL_PULLBACK_BADGE_FA}
+              {statusData?.strategy_badge_fa || PERP_AUTOPILOT_BADGE_FA}
             </span>
             <span className="rounded bg-slate-200 text-slate-900 px-2 py-0.5 font-mono text-[10px] font-extrabold ltr-num">
               {reports.length} گزارش
@@ -1570,9 +1320,9 @@ export const DailyReportTab: React.FC<Props> = ({
               data-testid="daily-report-filter-timeframe"
               className="h-7 rounded-md border border-slate-300 bg-white px-2 font-bold text-slate-800"
             >
-              <option value="all">افق: همه (روزانه + هفتگی)</option>
-              <option value="daily">فقط روزانه (KXAMZND)</option>
-              <option value="weekly">فقط هفتگی (KXAMZNW)</option>
+              <option value="all">افق: همه (روزانه + هفتگی ← KXAMZNPERP)</option>
+              <option value="daily">فقط روزانه (DAILY ← KXAMZNPERP)</option>
+              <option value="weekly">فقط هفتگی (WEEKLY ← KXAMZNPERP)</option>
             </select>
 
             {/* Mode Filter */}
@@ -1596,7 +1346,7 @@ export const DailyReportTab: React.FC<Props> = ({
             >
               <option value="all">وضعیت: همه رکوردها</option>
               <option value="open">فقط پوزیشن‌های باز / در رصد</option>
-              <option value="settled">فقط بسته‌شده (Auto-TP / تسویه ۱۷:۰۰)</option>
+              <option value="settled">فقط بسته‌شده (تغییر پترن / تسویه)</option>
               <option value="skipped">فقط ردشده توسط گیت ایمنی</option>
             </select>
 
@@ -1614,7 +1364,7 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
 
           <div className="text-slate-500 font-semibold">
-            برای مشاهده کالبدشکافی کامل اعضا، سطوح TP1..TP3 و ریز پایه‌های سفارش روی هر ردیف کلیک کنید.
+            برای مشاهده کالبدشکافی کامل اعضا، پترن هفتگی KXAMZNPERP، سطوح TP1..TP3 و ریز سفارش‌ها روی هر ردیف کلیک کنید.
           </div>
         </div>
 
@@ -1627,7 +1377,7 @@ export const DailyReportTab: React.FC<Props> = ({
                 : 'هنوز هیچ گزارشی با فیلتر فعلی ثبت نشده است.'}
             </div>
             <div>
-              می‌توانید از باکس بالا روی دکمه <b>«⚡ اجرای فوری بررسی الان»</b> کلیک کنید یا از پنل کالشی یک سفارش Dry-Run ثبت نمایید.
+              می‌توانید از باکس بالا روی دکمه <b>«⚡ اجرای فوری بررسی الان»</b> کلیک کنید یا از تب ۲ یک تست تغییر پوزیشن کاغذی KXAMZNPERP ثبت نمایید.
             </div>
           </div>
         ) : (
@@ -1638,10 +1388,10 @@ export const DailyReportTab: React.FC<Props> = ({
                   <th className="px-2.5 py-2">تاریخ هدف و افق</th>
                   <th className="px-2 py-2">ساعت ثبت (ET) و منبع</th>
                   <th className="px-2.5 py-2">فرمول و توافق اعضا</th>
-                  <th className="px-2.5 py-2 text-center">سیگنال و تارگت میانه TP2 (روی P₀ ورود)</th>
-                  <th className="px-2 py-2 text-center">ضریب سایز و هیبرید</th>
-                  <th className="px-2.5 py-2">استرایک‌ها، EV/$ و قراردادها</th>
-                  <th className="px-2 py-2 text-center">هزینه کل، Free-Roll و Runner</th>
+                  <th className="px-2.5 py-2 text-center">سیگنال و قیمت مرجع P₀</th>
+                  <th className="px-2 py-2 text-center">اهرم / ضریب و پترن</th>
+                  <th className="px-2.5 py-2">قرارداد KXAMZNPERP (۰.۰۲ سهم)</th>
+                  <th className="px-2 py-2 text-center">ارزش معامله و استاپ‌لاس</th>
                   <th className="px-2.5 py-2 text-center">وضعیت / نحوه خروج</th>
                   <th className="px-2.5 py-2 text-center">سود و زیان خالص ($ و ROI %)</th>
                 </tr>
@@ -1652,11 +1402,15 @@ export const DailyReportTab: React.FC<Props> = ({
                   const isUp = rep.predicted_dir === 'UP';
                   const cs = rep.consensus_sizing;
                   const splitFa = toPersianDigits(cs?.barbell_split_label || '60/40');
+                  const isPerp =
+                    rep.series_ticker === 'KXAMZNPERP' ||
+                    rep.strategy_id === 'KXAMZNPERP_WEEKLY_32_PLAYBOOK_V1' ||
+                    Boolean(rep.pattern_code);
                   const isDualV1 =
                     rep.strategy_id === 'DUAL_ATM_PULLBACK_V1' ||
                     rep.tranche_code === 'DUAL_V1' ||
                     rep.legs.some((l) => l.role === 'atm_50' || l.role === 'pullback_limit');
-                  const effMult = cs?.effective_multiplier ?? 1.0;
+                  const effMult = rep.target_leverage ?? cs?.effective_multiplier ?? 1.0;
                   const isClosed =
                     rep.status === 'TP_HIT' ||
                     rep.status === 'SETTLED_WIN' ||
@@ -1787,7 +1541,7 @@ export const DailyReportTab: React.FC<Props> = ({
                           </div>
                         </td>
 
-                        {/* 4. Signal & TP2 Median on Entry P0 + ATR / Move ATR */}
+                        {/* 4. Signal & TP2 Median on Entry P0 */}
                         <td className="px-2.5 py-2.5 text-center whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
                             <span
@@ -1813,62 +1567,75 @@ export const DailyReportTab: React.FC<Props> = ({
                               TP2 ★ ${formatPrice(rep.tp2.price)} ({formatSignedPct(rep.tp2.pct)})
                             </div>
                           )}
-                          {typeof rep.p0_implied_cents === 'number' ? (
-                            <div
-                              dir="ltr"
-                              className={`font-mono text-[10px] font-bold ltr-num mt-0.5 ${
-                                rep.anti_chase_triggered || rep.p0_implied_cents > 68
-                                  ? 'text-amber-700'
-                                  : rep.p0_implied_cents >= 18 && rep.p0_implied_cents <= 38
-                                  ? 'text-emerald-700'
-                                  : rep.p0_implied_cents < 18
-                                  ? 'text-rose-700'
-                                  : 'text-sky-800'
-                              }`}
-                            >
-                              P₀ Implied: {rep.p0_implied_cents.toFixed(1)}¢
-                              {typeof rep.live_implied_move_usd === 'number'
-                                ? ` (Move:±$${rep.live_implied_move_usd.toFixed(2)})`
-                                : ''}
+                          {isPerp && rep.share_price_usd ? (
+                            <div dir="ltr" className="font-mono text-[10px] font-bold text-amber-800 ltr-num mt-0.5">
+                              AMZN:${formatPrice(rep.share_price_usd)} · 0.02sh:$
+                              {(rep.contract_price_usd ?? rep.share_price_usd * 0.02).toFixed(4)}
                             </div>
-                          ) : (
-                            typeof rep.favorable_move_atr === 'number' && (
-                              <div
-                                dir="ltr"
-                                className={`font-mono text-[10px] font-bold ltr-num mt-0.5 ${
-                                  rep.anti_chase_triggered || rep.favorable_move_atr > 0.6
-                                    ? 'text-rose-700'
-                                    : rep.favorable_move_atr <= -0.25
-                                    ? 'text-indigo-700'
-                                    : 'text-slate-600'
-                                }`}
-                              >
-                                Move: {rep.favorable_move_atr >= 0 ? '+' : ''}
-                                {rep.favorable_move_atr.toFixed(2)} ATR
-                                {rep.atr_14d ? ` (ATR:$${rep.atr_14d.toFixed(2)})` : ''}
-                              </div>
-                            )
-                          )}
+                          ) : null}
                         </td>
 
-                        {/* 5. Consensus Multiplier & Dual-Position / Hybrid Split */}
+                        {/* 5. Target Leverage & 32-Pattern Code */}
                         <td className="px-2 py-2.5 text-center whitespace-nowrap">
                           <div className="font-mono text-xs font-extrabold text-slate-900 ltr-num">
                             {effMult.toFixed(2)}x
                           </div>
-                          <div className="text-[10px] font-bold text-amber-900">
-                            {isDualV1 ? `دو پوزیشنی ${splitFa}` : `هیبرید ${splitFa}`}
-                          </div>
-                          {rep.legs.length > 0 && (
-                            <div className="text-[9px] font-bold text-indigo-800 mt-0.5">
-                              {toPersianDigits(rep.legs.length)} پله فعال
-                            </div>
+                          {isPerp ? (
+                            <>
+                              <div
+                                dir="ltr"
+                                className="font-mono text-[10px] font-extrabold text-amber-950 ltr-num"
+                              >
+                                {rep.pattern_code || 'PERP'}
+                              </div>
+                              <div className="text-[9px] font-bold text-indigo-800 mt-0.5">
+                                {rep.perp_category || 'KXAMZNPERP'}
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className="text-[10px] font-bold text-amber-900">
+                                {isDualV1 ? `دو پوزیشنی ${splitFa}` : `هیبرید ${splitFa}`}
+                              </div>
+                              {rep.legs.length > 0 && (
+                                <div className="text-[9px] font-bold text-indigo-800 mt-0.5">
+                                  {toPersianDigits(rep.legs.length)} پله فعال
+                                </div>
+                              )}
+                            </>
                           )}
                         </td>
 
-                        {/* 6. Strikes, EV/$ %, Contracts & Live Leg 2 Status */}
+                        {/* 6. KXAMZNPERP 0.02-Share Contracts (or Legacy Legs) */}
                         <td className="px-2.5 py-2.5 whitespace-nowrap">
-                          {legMetas.length > 0 ? (
+                          {isPerp ? (
+                            <div dir="ltr" className="font-mono text-[11px] text-slate-900 ltr-num space-y-0.5">
+                              <div className="flex items-center gap-1 flex-wrap">
+                                <span
+                                  className={`px-1.5 py-0.2 rounded text-[9px] font-extrabold ${
+                                    (rep.delta_contracts ?? 0) >= 0
+                                      ? 'bg-emerald-100 text-emerald-900'
+                                      : 'bg-rose-100 text-rose-900'
+                                  }`}
+                                >
+                                  {(rep.delta_contracts ?? 0) >= 0 ? 'BID' : 'ASK'}
+                                </span>
+                                <span className="font-extrabold">
+                                  {Math.abs(rep.delta_contracts ?? rep.legs[0]?.contracts ?? 0).toFixed(2)}×
+                                </span>
+                                <span className="font-semibold text-amber-900">KXAMZNPERP</span>
+                                {rep.contract_price_usd ? (
+                                  <span className="text-slate-600">@${rep.contract_price_usd.toFixed(4)}</span>
+                                ) : null}
+                              </div>
+                              {typeof rep.target_contracts === 'number' && (
+                                <div className="text-[10px] text-slate-600 font-bold">
+                                  Target: {rep.target_contracts >= 0 ? '+' : ''}
+                                  {rep.target_contracts.toFixed(2)} (0.02 AMZN)
+                                </div>
+                              )}
+                            </div>
+                          ) : legMetas.length > 0 ? (
                             <div className="space-y-0.5">
                               {legMetas.map(({ lg, meta }, legIdx) => (
                                 <div
@@ -1901,71 +1668,38 @@ export const DailyReportTab: React.FC<Props> = ({
                                     EV/$:{meta.evPct >= 0 ? '+' : ''}
                                     {meta.evPct.toFixed(1)}%
                                   </span>
-                                  {meta.pullbackBadge && (
-                                    <span
-                                      data-testid={`daily-report-leg2-badge-${rep.report_id}`}
-                                      className={`px-1.5 py-0.2 rounded border text-[9px] font-extrabold ${meta.pullbackBadge.cls}`}
-                                    >
-                                      {meta.pullbackBadge.text}
-                                    </span>
-                                  )}
                                 </div>
                               ))}
-                            </div>
-                          ) : rep.best_candidate_snapshot ? (
-                            <div className="text-[10px] text-slate-500">
-                              بهترین کاندیدا:{' '}
-                              <span dir="ltr" className="font-mono ltr-num">
-                                {rep.best_candidate_snapshot.strike_display} (
-                                {rep.best_candidate_snapshot.net_edge_cents >= 0 ? '+' : ''}
-                                {rep.best_candidate_snapshot.net_edge_cents.toFixed(1)}¢
-                                {typeof rep.best_candidate_snapshot.ev_per_dollar_pct ===
-                                  'number' &&
-                                  ` · EV/$:${
-                                    rep.best_candidate_snapshot.ev_per_dollar_pct >= 0
-                                      ? '+'
-                                      : ''
-                                  }${rep.best_candidate_snapshot.ev_per_dollar_pct.toFixed(1)}%`}
-                                )
-                              </span>
                             </div>
                           ) : (
                             <span className="text-[11px] text-slate-400">بدون سفارش</span>
                           )}
                         </td>
 
-                        {/* 7. Filled Cost, Resting Commitment & No-TP / Free-Roll */}
+                        {/* 7. Notional Cost & Zero Stop-Loss */}
                         <td className="px-2 py-2.5 text-center whitespace-nowrap font-mono ltr-num">
                           {legMetas.length > 0 ? (
                             <div className="space-y-0.5">
                               <div className="font-extrabold text-slate-950">
                                 ${rep.total_cost_usd.toFixed(2)}
                               </div>
-                              {(rep.committed_resting_cost_usd ?? 0) > 0 && (
-                                <div className="text-[9px] font-extrabold text-amber-950 bg-amber-50 border border-amber-300 rounded px-1.5 py-0.2 inline-block">
-                                  Resting: ${rep.committed_resting_cost_usd!.toFixed(2)}
+                              {isPerp ? (
+                                <div className="text-[9px] text-emerald-900 font-extrabold">
+                                  🛡️ سقف ≤ ۲.۵x · بدون SL
                                 </div>
-                              )}
-                              {totalFreeRollContracts > 0 ? (
+                              ) : totalFreeRollContracts > 0 ? (
                                 <div className="text-[10px] font-extrabold text-amber-900 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.2 inline-block">
                                   Free-Roll: {totalFreeRollContracts}×
                                   {firstFreeRollLeg?.lg.auto_tp_cents
                                     ? ` @${firstFreeRollLeg.lg.auto_tp_cents}¢`
                                     : ''}
                                 </div>
-                              ) : rep.legs.some((l) => l.auto_tp_cents) ? (
-                                <div className="text-[10px] text-amber-800 font-bold">
-                                  TP:{' '}
-                                  {rep.legs
-                                    .map((l) => (l.auto_tp_cents ? `${l.auto_tp_cents}¢` : '—'))
-                                    .join(' / ')}
-                                </div>
                               ) : (
                                 <div className="text-[9px] text-teal-900 font-extrabold">
                                   🔒 بدون TP (تسویه ۱۷:۰۰)
                                 </div>
                               )}
-                              {totalRunnerContracts > 0 && (
+                              {totalRunnerContracts > 0 && !isPerp && (
                                 <div className="text-[10px] font-extrabold text-indigo-900 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.2 block">
                                   Runner: {totalRunnerContracts}× → $1.00
                                 </div>
@@ -2184,7 +1918,7 @@ export const DailyReportTab: React.FC<Props> = ({
                                       جدول ریز پایه‌های سفارش و استرایک‌های کالشی ({rep.legs.length} پله)
                                     </span>
                                     <span className="rounded border border-indigo-300 bg-indigo-50 text-indigo-950 px-2 py-0.5 text-[10px]">
-                                      {rep.strategy_badge_fa || DUAL_PULLBACK_BADGE_FA}
+                                      {rep.strategy_badge_fa || PERP_AUTOPILOT_BADGE_FA}
                                     </span>
                                   </div>
                                   <div className="overflow-x-auto">

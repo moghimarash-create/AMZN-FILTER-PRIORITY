@@ -27,12 +27,17 @@ DEFAULT_PROFILE_NAME: str = "AMZN (Amazon · 94 Cols)"
 
 # Kalshi Trade API v2 Amazon Perp (`KXAMZNPERP`) + Daily/Weekly Series Tickers (strict cross-asset isolation)
 PERP_MARKET_TICKER: str = "KXAMZNPERP"
+ACTIVE_EXECUTION_TICKER: str = PERP_MARKET_TICKER
 PERP_MAX_SAFE_LEVERAGE: float = 2.50
 PERP_EXCHANGE_MAX_LEVERAGE: float = 4.96
 PERP_MAKER_FEE_RATE: float = 0.0002
 PERP_DEFAULT_CONTRACT_SIZE: float = 0.02
 PERP_DEFAULT_MIN_QTY: float = 0.01
 PERP_DEFAULT_TICK_SIZE: float = 0.0001
+PERP_SESSION_OPEN_SUNDAY_HM_ET: str = "18:00"
+PERP_SESSION_EVAL_OPEN_HM_ET: str = "18:05"
+PERP_MORNING_CHECK_HM_ET: str = "09:35"
+PERP_SESSION_CLOSE_FRIDAY_HM_ET: str = "17:00"
 
 DAILY_SERIES_TICKER: str = "KXAMZND"
 WEEKLY_SERIES_TICKER: str = "KXAMZNW"
@@ -93,6 +98,15 @@ def is_forbidden_foreign_client_order_id(client_order_id: Optional[str]) -> bool
         if cid == fb or cid.startswith(f"{fb}-") or cid.startswith(fb):
             return True
     return False
+
+
+def has_amzn_afp_client_order_id(client_order_id: Optional[str]) -> bool:
+    """Return True ONLY when `client_order_id` explicitly carries the `afp` prefix (`afp` or `afp-...`)."""
+    cid = str(client_order_id or "").strip().lower()
+    if not cid or is_forbidden_foreign_client_order_id(cid):
+        return False
+    pref = CLIENT_ORDER_ID_PREFIX.lower()
+    return cid == pref or cid.startswith(f"{pref}-")
 
 
 def normalize_and_assert_amzn_client_order_id(

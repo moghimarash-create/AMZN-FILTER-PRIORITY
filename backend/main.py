@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .asset_config import (
+    ACTIVE_EXECUTION_TICKER,
     ALLOWED_SERIES_PREFIXES,
     ASSET_CODE,
     ASSET_NAME_EN,
@@ -28,6 +29,7 @@ from .asset_config import (
     DAILY_REPORTS_XLSX_PREFIX,
     DAILY_SERIES_TICKER,
     EXPORT_XLSX_FILENAME,
+    PERP_MARKET_TICKER,
     SERVICE_CODE,
     SERVICE_TITLE,
     STRIKE_STEP_USD,
@@ -302,7 +304,7 @@ _LOGIN_PAGE_HTML = """<!DOCTYPE html>
 
       <h1>ورود به سامانه تحلیل اولویت آمازون (AMZN)</h1>
       <p class="subtitle">
-        موتور ۹۴ ستونی فیلتر اولویت اکسل سهام آمازون و تابلوی ارزش منصفانه استرایک کالشی (KXAMZND / KXAMZNW). برای ادامه، رمز عبور سامانه را وارد کنید.
+        موتور ۹۴ ستونی فیلتر اولویت اکسل سهام آمازون و پلی‌بوک ۳۲ پترن ثابت هفتگی قرارداد دائمی کالشی (KXAMZNPERP). برای ادامه، رمز عبور سامانه را وارد کنید.
       </p>
 
       <form id="gfp-login-form" autocomplete="on">
@@ -687,11 +689,14 @@ class AutoPilotConfigRequest(BaseModel):
 class PerpConfigUpdateRequest(BaseModel):
     profile_id: Optional[str] = None
     target_date: Optional[str] = None
+    enabled: Optional[bool] = None
     perp_enabled: Optional[bool] = None
     perp_block_mode: Optional[str] = None
     perp_zigzag_mode: Optional[str] = None
     perp_base_budget_usd: Optional[float] = None
     execution_mode: Optional[str] = None
+    daily_chain_id: Optional[str] = None
+    weekly_chain_id: Optional[str] = None
 
 
 class PerpRebalanceRequest(BaseModel):
@@ -979,6 +984,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "asset_name_fa": ASSET_NAME_FA,
             "service": SERVICE_CODE,
             "title": SERVICE_TITLE,
+            "execution_ticker": ACTIVE_EXECUTION_TICKER,
+            "perp_ticker": PERP_MARKET_TICKER,
             "daily_series": DAILY_SERIES_TICKER,
             "weekly_series": WEEKLY_SERIES_TICKER,
             "version": __version__,
@@ -2243,7 +2250,16 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.post("/api/perp/config")
     def api_perp_save_config(payload: PerpConfigUpdateRequest) -> Dict[str, Any]:
         updates: Dict[str, Any] = {}
-        for k in ("perp_enabled", "perp_block_mode", "perp_zigzag_mode", "perp_base_budget_usd", "execution_mode"):
+        for k in (
+            "enabled",
+            "perp_enabled",
+            "perp_block_mode",
+            "perp_zigzag_mode",
+            "perp_base_budget_usd",
+            "execution_mode",
+            "daily_chain_id",
+            "weekly_chain_id",
+        ):
             val = getattr(payload, k, None)
             if val is not None:
                 updates[k] = val
@@ -2262,6 +2278,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return {
             "ok": True,
             "config": saved_cfg,
+            "status": autopilot.get_status(),
             "snapshot": snap,
             "message": "تنظیمات پلی‌بوک هفتگی KXAMZNPERP با موفقیت ذخیره شد.",
         }
